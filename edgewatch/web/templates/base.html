@@ -3,43 +3,61 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>{% block title %}EdgeWatch{% endblock %}</title>
-  <script>
-    try { const t = localStorage.getItem("ew-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
-  </script>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%274%27 fill=%27%232a78d6%27/%3E%3Ccircle cx=%278%27 cy=%278%27 r=%273%27 fill=%27none%27 stroke=%27white%27 stroke-width=%271.6%27/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%273%27 fill=%27%23111418%27/%3E%3Cpath d=%27M8 2.5 13 5.3v5.4L8 13.5 3 10.7V5.3z%27 fill=%27none%27 stroke=%27%234c90f0%27 stroke-width=%271.4%27/%3E%3Ccircle cx=%278%27 cy=%278%27 r=%271.6%27 fill=%27%234c90f0%27/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>EdgeWatch</div>
-    <nav class="nav" aria-label="Pages">
-      {% for key, label, week in nav %}
-        {% if week %}<span title="Arrives in {{ week }}">{{ label }}<small>{{ week }}</small></span>
-        {% else %}<a href="/{{ key }}" class="{{ 'active' if key == active }}">{{ label }}</a>{% endif %}
-      {% endfor %}
-    </nav>
-    <div class="meta">
-      {% if catalog %}KEV catalog {{ catalog }} · {% endif %}
-      {% if updated %}updated {{ updated[:16].replace('T', ' ') }} UTC{% else %}no data loaded yet{% endif %}
+<div class="shell">
+  {% set icons = {
+    "brief": '<path d="M4 5h16M4 10h16M4 15h10M4 20h7"/>',
+    "performance": '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    "landscape": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+    "health": '<path d="M3 12h4l2-6 4 12 2-6h6"/>',
+  } %}
+  <nav class="rail" aria-label="Pages">
+    <div class="logo" aria-label="EdgeWatch">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#4c90f0" stroke-width="1.6">
+        <path d="M12 2.5 20.5 7.3v9.4L12 21.5 3.5 16.7V7.3z"/><circle cx="12" cy="12" r="2.6" fill="#4c90f0" stroke="none"/>
+      </svg>
     </div>
-    <button class="theme-btn" id="theme-btn" type="button" aria-label="Toggle dark mode">Theme</button>
-  </header>
-  <main>{% block content %}{% endblock %}</main>
-  <footer>
-    Data: CISA Known Exploited Vulnerabilities catalog, NVD, CVE Program, FIRST EPSS.
-    API docs at <a href="/docs">/docs</a>.
-  </footer>
-  <script>
-    document.getElementById("theme-btn").addEventListener("click", () => {
-      const root = document.documentElement;
-      const dark = root.dataset.theme ? root.dataset.theme === "dark"
-                                      : matchMedia("(prefers-color-scheme: dark)").matches;
-      root.dataset.theme = dark ? "light" : "dark";
-      try { localStorage.setItem("ew-theme", root.dataset.theme); } catch (e) {}
-      window.dispatchEvent(new Event("themechange"));
-    });
-  </script>
-  {% block scripts %}{% endblock %}
+    {% for key, label, week in nav %}
+      {% set svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' ~ icons[key] ~ '</svg>' %}
+      {% if week %}<span data-tip="{{ label }} · {{ week }}">{{ svg|safe }}</span>
+      {% else %}<a href="/{{ key }}" class="{{ 'active' if key == active }}" data-tip="{{ label }}" aria-label="{{ label }}">{{ svg|safe }}</a>{% endif %}
+    {% endfor %}
+    <div class="spacer"></div>
+    <a href="/docs" data-tip="API reference" aria-label="API reference">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>
+    </a>
+  </nav>
+
+  <div>
+    <header class="topbar">
+      <div class="crumbs"><span class="lead">EdgeWatch</span><i class="lead">/</i><span class="lead">Intel</span><i class="lead">/</i><b>{% block crumb %}{% endblock %}</b></div>
+      <div class="right">
+        <div class="status feed" title="Last successful KEV sync">
+          <span class="dot {{ '' if updated else 'off' }}"></span>
+          {% if catalog %}KEV {{ catalog }}{% else %}No data{% endif %}
+          {% if updated %}<span style="color:var(--text-3)">· synced {{ updated[:16].replace('T', ' ') }}Z</span>{% endif %}
+        </div>
+        <div class="clock" id="clock"></div>
+      </div>
+    </header>
+    <main>{% block content %}{% endblock %}</main>
+    <footer>
+      Sources: CISA Known Exploited Vulnerabilities, NVD, CVE Program, FIRST EPSS · <a href="/docs">API reference</a>
+    </footer>
+  </div>
+</div>
+<script>
+  (function tick() {
+    const d = new Date();
+    document.getElementById("clock").textContent = d.toISOString().slice(0, 16).replace("T", " ") + "Z";
+    setTimeout(tick, 30000);
+  })();
+</script>
+{% block scripts %}{% endblock %}
 </body>
 </html>

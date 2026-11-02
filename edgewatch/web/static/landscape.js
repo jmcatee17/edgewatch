@@ -1,43 +1,51 @@
-/* Threat landscape page: fetches /api/* and draws charts + tables. */
+/* Threat landscape: fetches /api/* and draws the panels. */
 (() => {
   const state = { period: "all" };
   const charts = {};
-
-  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (n) => (n == null ? "–" : Number(n).toLocaleString());
   const pct = (x, d = 0) => (x == null ? "–" : (x * 100).toFixed(d) + "%");
   const CATEGORY = {
     firewall_vpn: "Firewall / VPN", remote_access: "Remote access", router: "Router",
-    adc_gateway: "ADC / gateway", email_gateway: "Email gateway", edge_mgmt: "Edge management",
+    adc_gateway: "ADC / gateway", email_gateway: "Email gateway", edge_mgmt: "Edge mgmt plane",
   };
-  const api = (path) => fetch(path).then((r) => { if (!r.ok) throw new Error(path + " " + r.status); return r.json(); });
-  const q = (extra = "") => `period=${state.period}${extra}`;
+  const api = (p) => fetch(p).then((r) => { if (!r.ok) throw new Error(`${p} ${r.status}`); return r.json(); });
+  const q = () => `period=${state.period}`;
+  const set = (id, html) => { document.getElementById(id).innerHTML = html; };
+  const text = (id, t) => { document.getElementById(id).textContent = t; };
 
-  function baseOptions({ horizontal = false, percent = false, stacked = false } = {}) {
-    const grid = css("--grid"), muted = css("--text-muted");
-    const valueAxis = {
+  Chart.defaults.font.family = css("--font");
+  Chart.defaults.font.size = 11;
+  Chart.defaults.color = css("--text-3");
+
+  function options({ horizontal = false, percent = false, stacked = false } = {}) {
+    const mono = { family: css("--mono"), size: 10.5 };
+    const value = {
       beginAtZero: true, stacked, border: { display: false },
-      grid: { color: grid, lineWidth: 1, drawTicks: false },
-      ticks: { color: muted, padding: 8, ...(percent ? { maxTicksLimit: 6 } : { precision: 0 }), font: { size: 11 },
+      grid: { color: css("--grid"), lineWidth: 1, drawTicks: false },
+      ticks: { color: css("--text-3"), padding: 8, font: mono,
+               ...(percent ? { maxTicksLimit: 6 } : { precision: 0 }),
                callback: (v) => (percent ? Math.round(v * 100) + "%" : Number(v).toLocaleString()) },
     };
-    const catAxis = {
-      stacked, border: { color: css("--border") }, grid: { display: false },
-      ticks: { color: css("--text-secondary"), font: { size: 11 }, autoSkip: true, maxRotation: 0 },
+    const cat = {
+      stacked, border: { color: css("--line-strong") }, grid: { display: false },
+      ticks: { color: css("--text-2"), autoSkip: true, maxRotation: 0, padding: 6,
+               font: horizontal ? { size: 11 } : mono },
     };
     return {
-      responsive: true, maintainAspectRatio: false, animation: { duration: 250 },
+      responsive: true, maintainAspectRatio: false, animation: { duration: 300 },
       indexAxis: horizontal ? "y" : "x",
       interaction: { mode: "index", intersect: false },
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: css("--surface-1"), titleColor: css("--text-primary"), bodyColor: css("--text-secondary"),
-          borderColor: css("--border"), borderWidth: 1, padding: 10, boxPadding: 4, usePointStyle: true,
+          backgroundColor: "#0c0f12", borderColor: css("--line-strong"), borderWidth: 1, cornerRadius: 2,
+          titleColor: css("--text"), bodyColor: css("--text-2"), titleFont: { weight: "600", size: 11.5 },
+          bodyFont: { family: css("--mono"), size: 11 }, padding: 10, boxWidth: 8, boxHeight: 8, boxPadding: 4,
         },
       },
-      scales: horizontal ? { x: valueAxis, y: catAxis } : { x: catAxis, y: valueAxis },
+      scales: horizontal ? { x: value, y: cat } : { x: cat, y: value },
     };
   }
 
@@ -46,47 +54,79 @@
     charts[id] = new Chart(document.getElementById(id), config);
   }
 
-  function table(el, headers, rows) {
-    const head = headers.map(([h, cls]) => `<th class="${cls || ""}">${esc(h)}</th>`).join("");
+  function table(id, cols, rows, empty = "No data for this period") {
+    const head = cols.map(([h, c]) => `<th class="${c || ""}">${esc(h)}</th>`).join("");
     const body = rows.length
-      ? rows.map((r) => "<tr>" + r.map((c, i) => `<td class="${headers[i][1] || ""}">${c}</td>`).join("") + "</tr>").join("")
-      : `<tr><td colspan="${headers.length}" class="muted">No data for this period.</td></tr>`;
-    document.getElementById(el).innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+      ? rows.map((r) => "<tr>" + r.map((v, i) => `<td class="${cols[i][1] || ""}">${v}</td>`).join("") + "</tr>").join("")
+      : `<tr><td colspan="${cols.length}" class="empty-row">${empty}</td></tr>`;
+    set(id, `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`);
   }
 
-  // ------------------------------------------------------------- sections
+  const barCell = (share, label) =>
+    `<div class="bar-cell"><span>${label}</span><span class="track"><span class="fill" style="display:block;width:${Math.round((share || 0) * 100)}%"></span></span></div>`;
+  const catTag = (c) => (c ? `<span class="tag cat-${esc(c)}">${esc(CATEGORY[c] || c)}</span>` : "");
+  const sev = (s) => (s == null ? '<span style="color:var(--text-3)">–</span>'
+    : `<span class="sev ${s >= 9 ? "crit" : s >= 7 ? "high" : "med"}">${Number(s).toFixed(1)}</span>`);
 
-  async function loadSummary() {
+  // ---------------------------------------------------------------- KPIs
+
+  async function loadSummary(months) {
     const s = await api(`/api/landscape/summary?${q()}`);
-    document.getElementById("k-share").textContent = pct(s.edge_share);
-    document.getElementById("k-share-note").textContent = `${fmt(s.kev_edge)} of ${fmt(s.kev_total)} KEV additions`;
-    document.getElementById("k-edge").textContent = fmt(s.kev_edge);
-    document.getElementById("k-edge-note").textContent = state.period === "all" ? "All entries in the catalog" : "Added in this period";
-    document.getElementById("k-days").textContent = s.edge_median_days_to_kev == null ? "–" : fmt(Math.round(s.edge_median_days_to_kev));
-    document.getElementById("k-days-note").textContent = s.edge_days_sample
-      ? `${pct(s.edge_within_30d_share)} listed within 30 days (n=${fmt(s.edge_days_sample)})` : "Needs CVE publication dates";
-    document.getElementById("k-ransom").textContent = fmt(s.edge_ransomware);
+    text("k-share", pct(s.edge_share, 1));
+    document.getElementById("k-share-meter").style.width = pct(s.edge_share || 0, 1);
+    set("k-share-note", `<b>${fmt(s.kev_edge)}</b> of ${fmt(s.kev_total)} KEV entries`);
+    text("k-edge", fmt(s.kev_edge));
+    set("k-edge-note", state.period === "all" ? "All entries · trend: last 24 months" : "Added in period · trend: last 24 months");
+    set("k-days", s.edge_median_days_to_kev == null ? "–" : `${fmt(Math.round(s.edge_median_days_to_kev))}<small>d</small>`);
+    set("k-days-note", s.edge_days_sample
+      ? `<b>${pct(s.edge_within_30d_share)}</b> within 30 days · n=${fmt(s.edge_days_sample)}` : "Needs CVE publication dates");
+    text("k-ransom", fmt(s.edge_ransomware));
+    set("k-ransom-note", s.kev_edge ? `<b>${pct(s.edge_ransomware / s.kev_edge)}</b> of edge entries · CISA flag` : "CISA known ransomware use");
+
+    const last = months.slice(-24);
+    draw("spark", {
+      type: "bar",
+      data: { labels: last.map((m) => m.month), datasets: [{ data: last.map((m) => m.edge), backgroundColor: css("--edge"), barPercentage: 0.7, categoryPercentage: 1, borderRadius: 1 }] },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, events: [],
+                 plugins: { legend: { display: false }, tooltip: { enabled: false } },
+                 scales: { x: { display: false }, y: { display: false, beginAtZero: true } } },
+    });
   }
 
-  async function loadMonthly() {
-    const rows = await api(`/api/trends/kev?group_by=month&${q()}`);
-    const surface = css("--surface-1");
+  // ---------------------------------------------------------------- charts
+
+  function drawMonthly(rows) {
     draw("c-monthly", {
       type: "bar",
       data: {
         labels: rows.map((r) => r.month),
         datasets: [
-          { label: "Edge", data: rows.map((r) => r.edge), backgroundColor: css("--series-edge"),
-            maxBarThickness: 24, borderSkipped: "bottom", borderRadius: 0 },
-          { label: "Other", data: rows.map((r) => r.non_edge), backgroundColor: css("--series-other"),
-            maxBarThickness: 24, borderColor: surface, borderWidth: { bottom: 2 }, borderSkipped: false,
-            borderRadius: { topLeft: 4, topRight: 4 } },
+          { label: "Edge", data: rows.map((r) => r.edge), backgroundColor: css("--edge"), maxBarThickness: 20, borderSkipped: "bottom" },
+          { label: "Other", data: rows.map((r) => r.non_edge), backgroundColor: css("--other"), maxBarThickness: 20,
+            borderColor: css("--panel"), borderWidth: { bottom: 2 }, borderSkipped: false, borderRadius: { topLeft: 2, topRight: 2 } },
         ],
       },
-      options: baseOptions({ stacked: true }),
+      options: options({ stacked: true }),
     });
     table("t-monthly", [["Month"], ["Edge", "num"], ["Other", "num"], ["Edge share", "num"]],
-      rows.slice().reverse().map((r) => [esc(r.month), fmt(r.edge), fmt(r.non_edge), pct(r.edge / (r.edge + r.non_edge))]));
+      rows.slice().reverse().map((r) => [esc(r.month), fmt(r.edge), fmt(r.non_edge), pct(r.edge / ((r.edge + r.non_edge) || 1), 1)]));
+  }
+
+  function hbar(id, rows, labelFn) {
+    const opts = options({ horizontal: true });
+    opts.plugins.tooltip.callbacks = {
+      label: (ctx) => {
+        const r = rows[ctx.dataIndex];
+        return ` ${fmt(r.count)} entries` + (r.ransomware ? ` · ${fmt(r.ransomware)} ransomware` : "");
+      },
+    };
+    draw(id, {
+      type: "bar",
+      data: { labels: rows.map(labelFn), datasets: [
+        { label: "Entries", data: rows.map((r) => r.count), backgroundColor: css("--edge"), maxBarThickness: 14, borderRadius: 2, borderSkipped: "start" },
+      ] },
+      options: opts,
+    });
   }
 
   async function loadBreakdowns() {
@@ -94,131 +134,106 @@
       api(`/api/trends/kev?group_by=vendor&edge_only=true&limit=15&${q()}`),
       api(`/api/trends/kev?group_by=category&${q()}`),
     ]);
-    const hbar = (id, rows, labelFn) => {
-      const opts = baseOptions({ horizontal: true });
-      opts.plugins.tooltip.callbacks = {
-        label: (ctx) => {
-          const r = rows[ctx.dataIndex];
-          return ` ${fmt(r.count)} entries${r.ransomware ? `, ${fmt(r.ransomware)} ransomware-linked` : ""}`;
-        },
-      };
-      draw(id, {
-        type: "bar",
-        data: { labels: rows.map(labelFn),
-                datasets: [{ data: rows.map((r) => r.count), backgroundColor: css("--series-edge"),
-                             maxBarThickness: 18, borderRadius: 4, borderSkipped: "start" }] },
-        options: opts,
-      });
-    };
     hbar("c-vendors", vendors, (r) => r.name);
     hbar("c-cats", cats, (r) => CATEGORY[r.name] || r.name);
-    table("t-vendors", [["Vendor"], ["Entries", "num"], ["Ransomware-linked", "num"]],
-      vendors.map((r) => [esc(r.name), fmt(r.count), fmt(r.ransomware)]));
-    table("t-cats", [["Category"], ["Entries", "num"], ["Ransomware-linked", "num"]],
-      cats.map((r) => [esc(CATEGORY[r.name] || r.name), fmt(r.count), fmt(r.ransomware)]));
+    table("t-vendors", [["Vendor"], ["Entries", "num"], ["Ransomware", "num"]],
+      vendors.map((r) => [`<span class="strong">${esc(r.name)}</span>`, fmt(r.count), fmt(r.ransomware)]));
+    table("t-cats", [["Class"], ["Entries", "num"], ["Ransomware", "num"]],
+      cats.map((r) => [catTag(r.name), fmt(r.count), fmt(r.ransomware)]));
   }
 
   async function loadTiming() {
     const [h, vendors] = await Promise.all([
-      api(`/api/trends/time-to-kev?${q()}`),
-      api(`/api/trends/time-to-kev/vendors?${q()}`),
+      api(`/api/trends/time-to-kev?${q()}`), api(`/api/trends/time-to-kev/vendors?${q()}`),
     ]);
     const e = h.series.edge, o = h.series.non_edge;
-    document.getElementById("hist-sub").textContent =
-      `Share of KEV entries by days from CVE publication to KEV addition (edge n=${fmt(e.n)}, other n=${fmt(o.n)})`;
-    const opts = baseOptions({ percent: true });
+    text("hist-hint", `share of entries by days to KEV · edge n=${fmt(e.n)} · other n=${fmt(o.n)}`);
+    const opts = options({ percent: true });
     opts.plugins.tooltip.callbacks = {
       label: (ctx) => {
         const s = ctx.datasetIndex === 0 ? e : o;
         return ` ${ctx.dataset.label}: ${pct(s.shares[ctx.dataIndex], 1)} (${fmt(s.counts[ctx.dataIndex])})`;
       },
     };
-    draw("c-hist", {
-      type: "bar",
-      data: {
-        labels: h.buckets,
-        datasets: [
-          { label: "Edge", data: e.shares, backgroundColor: css("--series-edge"), maxBarThickness: 24,
-            borderRadius: 4, borderSkipped: "bottom", categoryPercentage: 0.7, barPercentage: 0.9 },
-          { label: "Other", data: o.shares, backgroundColor: css("--series-other"), maxBarThickness: 24,
-            borderRadius: 4, borderSkipped: "bottom", categoryPercentage: 0.7, barPercentage: 0.9 },
-        ],
-      },
-      options: opts,
-    });
-    table("t-hist", [["Days to KEV"], ["Edge", "num"], ["Edge share", "num"], ["Other", "num"], ["Other share", "num"]],
+    const ds = (label, s, color) => ({ label, data: s.shares, backgroundColor: color, maxBarThickness: 22,
+      borderRadius: 2, borderSkipped: "bottom", categoryPercentage: 0.66, barPercentage: 0.92 });
+    draw("c-hist", { type: "bar", data: { labels: h.buckets, datasets: [ds("Edge", e, css("--edge")), ds("Other", o, css("--other"))] }, options: opts });
+    table("t-hist", [["Days to KEV"], ["Edge", "num"], ["Edge %", "num"], ["Other", "num"], ["Other %", "num"]],
       h.buckets.map((b, i) => [esc(b), fmt(e.counts[i]), pct(e.shares[i], 1), fmt(o.counts[i]), pct(o.shares[i], 1)]));
     table("t-vendor-timing",
-      [["Vendor"], ["CVEs", "num"], ["Median days", "num"], ["Within 30 days", "num"], ["Zero-day", "num"]],
-      vendors.slice(0, 14).map((r) => [esc(r.vendor), fmt(r.n), fmt(Math.round(r.median_days)), pct(r.within_30d_share), pct(r.zero_day_share)]));
+      [["Vendor"], ["CVEs", "num"], ["Median", "num"], ["≤30 days", "num"], ["Zero-day", "num"]],
+      vendors.slice(0, 16).map((r) => [
+        `<span class="strong">${esc(r.vendor)}</span>`, fmt(r.n),
+        `${fmt(Math.round(r.median_days))}d`, barCell(r.within_30d_share, pct(r.within_30d_share)), pct(r.zero_day_share),
+      ]));
   }
 
   async function loadRecent() {
-    const rows = await api("/api/kev/recent?edge_only=true&limit=12");
-    table("t-recent",
-      [["CVE"], ["Added"], ["Vendor"], ["Vulnerability"], ["Category"], ["Days after publication", "num"], ["CVSS", "num"]],
+    const rows = await api("/api/kev/recent?edge_only=true&limit=25");
+    table("t-recent", [["Added"], ["CVE"], ["Vendor / vulnerability"], ["Class"], ["Days", "num"], ["CVSS", "num"]],
       rows.map((r) => [
+        `<span class="mono">${esc(r.date_added)}</span>`,
         `<a class="mono" href="https://nvd.nist.gov/vuln/detail/${esc(r.cve_id)}" target="_blank" rel="noopener">${esc(r.cve_id)}</a>`,
-        esc(r.date_added), esc(r.vendor),
-        esc(r.vulnerability_name) + (r.known_ransomware === "Known" ? ' <span class="pill ransom">ransomware</span>' : ""),
-        `<span class="pill">${esc(CATEGORY[r.edge_category] || r.edge_category || "")}</span>`,
-        r.days_to_kev == null ? '<span class="muted">–</span>' : fmt(r.days_to_kev),
-        r.cvss_score == null ? '<span class="muted">–</span>' : Number(r.cvss_score).toFixed(1),
+        `<span class="strong">${esc(r.vendor)}</span> · ${esc((r.vulnerability_name || "").replace(new RegExp("^" + (r.vendor || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*", "i"), ""))}` +
+          (r.known_ransomware === "Known" ? ' <span class="tag ransom">Ransomware</span>' : ""),
+        catTag(r.edge_category),
+        r.days_to_kev == null ? '<span style="color:var(--text-3)">–</span>' : `<span class="${r.days_to_kev <= 0 ? "delta-0" : ""}">${fmt(r.days_to_kev)}</span>`,
+        sev(r.cvss_score),
       ]));
   }
 
   async function loadReadiness() {
     const d = await api("/api/dataset/summary");
-    document.getElementById("rules-version").textContent = `edge rules ${d.rules_version}`;
+    text("rules-version", `Edge rules ${d.rules_version}`);
     const snaps = Object.values(d.snapshots).reduce((a, b) => a + b, 0);
-    const histSnaps = d.snapshots.nvd_history || 0;
-    document.getElementById("ready-stats").innerHTML = [
+    set("ready-stats", [
       [fmt(d.cves_nvd), "CVEs loaded from NVD"],
-      [fmt(d.edge_in_scope), "edge CVEs in scope (since Nov 2021)"],
-      [d.tagger_recall == null ? "–" : pct(d.tagger_recall), `edge tagger recall on KEV (n=${fmt(d.tagger_recall_n)})`],
-      [`${fmt(snaps)} / ${fmt(d.epss_scored)}`, `publication snapshots / EPSS scores${snaps ? ` · ${pct(histSnaps / snaps)} from NVD history` : ""}`],
-    ].map(([v, l]) => `<div class="stat"><b>${v}</b><span>${esc(l)}</span></div>`).join("");
+      [fmt(d.edge_in_scope), "Edge CVEs in scope since Nov 2021"],
+      [d.tagger_recall == null ? "–" : pct(d.tagger_recall, 1), `Tagger recall on edge KEV · n=${fmt(d.tagger_recall_n)}`],
+      [`${fmt(snaps)} / ${fmt(d.epss_scored)}`, "Publication snapshots / EPSS scores"],
+    ].map(([v, l]) => `<div class="stat"><b>${v}</b><span>${esc(l)}</span></div>`).join(""));
 
-    const train = d.labels.filter((r) => r.split === "train");
-    const callout = document.getElementById("ready-callout");
     if (!d.labels.length) {
-      callout.innerHTML = `<div class="callout">No labels yet. Run <code>edgewatch backfill</code> to load NVD, then <code>edgewatch daily</code>. The charts above only need the KEV catalog.</div>`;
+      set("ready-callout", `<div class="notice">No labels yet. Load NVD with <code>edgewatch backfill</code>, then <code>edgewatch labels</code>. The panels above need only the KEV catalog.</div>`);
     } else {
+      const train = d.labels.filter((r) => r.split === "train");
       const best = train.reduce((a, r) => ((r.positives || 0) > (a?.positives || 0) ? r : a), null);
       const ok = best && best.positives >= 200;
-      callout.innerHTML = `<div class="callout ${ok ? "" : "warn"}">${ok
+      set("ready-callout", `<div class="notice ${ok ? "ok" : "warn"}">${ok
         ? `Checkpoint met: ${fmt(best.positives)} edge positives in train at the ${best.window_days}-day window.`
-        : `Below target: the best window has ${fmt(best?.positives || 0)} edge positives in train (target ≈200). Consider a longer window or a wider edge definition.`}</div>`;
+        : `Below target: best window has ${fmt(best?.positives || 0)} edge positives in train (target ≈200). Try a longer window or widen the edge definition.`}</div>`);
     }
     const order = { train: 0, val: 1, test: 2, live: 3 };
     const rows = d.labels.slice().sort((a, b) => a.window_days - b.window_days || order[a.split] - order[b.split]);
-    table("t-labels",
-      [["Window"], ["Split"], ["Positives", "num"], ["Negatives", "num"], ["Pending", "num"], ["Positive rate", "num"]],
+    table("t-labels", [["Window"], ["Split"], ["Positives", "num"], ["Negatives", "num"], ["Pending", "num"], ["Positive rate", "num"]],
       rows.map((r) => {
         const done = (r.positives || 0) + (r.negatives || 0);
-        return [`${r.window_days} days`, esc(r.split), fmt(r.positives || 0), fmt(r.negatives || 0), fmt(r.pending || 0),
-                done ? pct((r.positives || 0) / done, 2) : "–"];
-      }));
+        return [`<span class="mono">${r.window_days}d</span>`, `<span class="tag">${esc(r.split)}</span>`, fmt(r.positives || 0),
+                fmt(r.negatives || 0), fmt(r.pending || 0), done ? pct((r.positives || 0) / done, 2) : "–"];
+      }), "Labels appear after the NVD backfill");
   }
 
-  // ------------------------------------------------------------- wiring
+  // ---------------------------------------------------------------- wiring
 
-  const loadFiltered = () => Promise.all([loadSummary(), loadMonthly(), loadBreakdowns(), loadTiming()])
-    .catch((e) => console.error(e));
+  async function loadFiltered() {
+    try {
+      const months = await api(`/api/trends/kev?group_by=month&${q()}`);
+      const allMonths = state.period === "all" ? months : await api("/api/trends/kev?group_by=month&period=24m");
+      drawMonthly(months);
+      await Promise.all([loadSummary(allMonths), loadBreakdowns(), loadTiming()]);
+    } catch (e) { console.error(e); }
+  }
 
   document.querySelectorAll("#period button").forEach((b) => b.addEventListener("click", () => {
     document.querySelectorAll("#period button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
     state.period = b.dataset.v;
     loadFiltered();
   }));
-  document.querySelectorAll(".toggle-table").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("[data-table]").forEach((b) => b.addEventListener("click", () => {
     const el = document.getElementById(b.dataset.table);
     el.hidden = !el.hidden;
-    b.textContent = el.hidden ? "Show table" : "Hide table";
+    b.setAttribute("aria-pressed", String(!el.hidden));
   }));
-  const redraw = () => { loadFiltered(); };
-  window.addEventListener("themechange", redraw);
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
 
   loadFiltered();
   loadRecent().catch(console.error);

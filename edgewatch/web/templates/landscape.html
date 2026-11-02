@@ -1,91 +1,109 @@
 {% extends "base.html" %}
 {% block title %}Threat landscape · EdgeWatch{% endblock %}
+{% block crumb %}Threat landscape{% endblock %}
 {% block content %}
-<div class="page-head">
+<div class="page-title">
   <div>
     <h1>Threat landscape</h1>
-    <p>What CISA has confirmed as exploited, and how much of it hits edge devices: firewalls, VPNs, routers, gateways.</p>
+    <p>Confirmed exploitation from the CISA KEV catalog, with edge devices (firewalls, VPNs, routers, gateways) broken out.</p>
   </div>
-  <div class="filters" role="group" aria-label="Filters">
-    <label for="period">Period</label>
-    <div class="seg" id="period">
-      <button data-v="all" aria-pressed="true">All</button>
-      <button data-v="24m" aria-pressed="false">24 months</button>
-      <button data-v="12m" aria-pressed="false">12 months</button>
-      <button data-v="6m" aria-pressed="false">6 months</button>
-    </div>
+  <div class="seg" id="period" role="group" aria-label="Period">
+    <button data-v="all" aria-pressed="true">All</button>
+    <button data-v="24m" aria-pressed="false">24M</button>
+    <button data-v="12m" aria-pressed="false">12M</button>
+    <button data-v="6m" aria-pressed="false">6M</button>
   </div>
 </div>
 
-<section class="grid kpis">
-  <div class="card kpi hero"><div class="label">Edge share of KEV additions</div><div class="value" id="k-share">–</div><div class="note" id="k-share-note"></div></div>
-  <div class="card kpi"><div class="label">Edge KEV entries</div><div class="value" id="k-edge">–</div><div class="note" id="k-edge-note"></div></div>
-  <div class="card kpi"><div class="label">Median days, publication to KEV (edge)</div><div class="value" id="k-days">–</div><div class="note" id="k-days-note"></div></div>
-  <div class="card kpi"><div class="label">Edge entries tied to ransomware</div><div class="value" id="k-ransom">–</div><div class="note">CISA "known ransomware campaign use"</div></div>
-</section>
-
-<section class="card" style="margin-bottom:16px">
-  <div class="card-head">
-    <div><h2>KEV additions per month</h2><div class="sub">Edge devices vs everything else, by date CISA added the entry. Nov 2021 is the launch seed list of older CVEs.</div></div>
-    <div class="legend"><span><i style="background:var(--series-edge)"></i>Edge</span><span><i style="background:var(--series-other)"></i>Other</span></div>
-  </div>
-  <div class="chart-box"><canvas id="c-monthly" role="img" aria-label="KEV additions per month, edge vs other"></canvas></div>
-  <button class="toggle-table" data-table="t-monthly">Show table</button>
-  <div class="data-table table-scroll" id="t-monthly" hidden></div>
-</section>
-
-<section class="grid two">
-  <div class="card">
-    <div class="card-head">
-      <div><h2>Edge vendors in KEV</h2><div class="sub">Entries per vendor; marked share linked to ransomware in tooltip</div></div>
-      <button class="toggle-table" data-table="t-vendors">Show table</button>
+<div class="board">
+  <section class="panel span-12">
+    <div class="kpis">
+      <div class="kpi">
+        <div class="label">Edge share of KEV</div>
+        <div class="row"><div class="value" id="k-share">–</div></div>
+        <div class="meter"><div id="k-share-meter" style="width:0"></div></div>
+        <div class="note" id="k-share-note"></div>
+      </div>
+      <div class="kpi">
+        <div class="label">Edge KEV entries</div>
+        <div class="row"><div class="value" id="k-edge">–</div><div class="spark"><canvas id="spark" aria-hidden="true"></canvas></div></div>
+        <div class="note" id="k-edge-note"></div>
+      </div>
+      <div class="kpi">
+        <div class="label">Median days to exploitation</div>
+        <div class="row"><div class="value" id="k-days">–</div></div>
+        <div class="note" id="k-days-note"></div>
+      </div>
+      <div class="kpi">
+        <div class="label">Ransomware-linked edge</div>
+        <div class="row"><div class="value" id="k-ransom">–</div></div>
+        <div class="note" id="k-ransom-note">CISA known ransomware campaign use</div>
+      </div>
     </div>
-    <div class="chart-box tall"><canvas id="c-vendors" role="img" aria-label="Edge KEV entries by vendor"></canvas></div>
-    <div class="data-table table-scroll" id="t-vendors" hidden></div>
-  </div>
-  <div class="card">
-    <div class="card-head">
-      <div><h2>Device categories</h2><div class="sub">Edge KEV entries by category</div></div>
-      <button class="toggle-table" data-table="t-cats">Show table</button>
+  </section>
+
+  <section class="panel span-8">
+    <div class="panel-head">
+      <h2>KEV additions</h2><span class="hint">per month · Nov 2021 = launch seed list</span>
+      <div class="tools">
+        <div class="key"><span><i style="background:var(--edge)"></i>Edge</span><span><i style="background:var(--other)"></i>Other</span></div>
+        <button class="btn-link" data-table="t-monthly" aria-pressed="false">Table</button>
+      </div>
     </div>
-    <div class="chart-box tall"><canvas id="c-cats" role="img" aria-label="Edge KEV entries by device category"></canvas></div>
-    <div class="data-table table-scroll" id="t-cats" hidden></div>
-  </div>
-</section>
+    <div class="panel-body"><div class="chart"><canvas id="c-monthly" role="img" aria-label="KEV additions per month, edge vs other"></canvas></div></div>
+    <div class="scroll capped" id="t-monthly" hidden></div>
+  </section>
 
-<section class="grid even">
-  <div class="card">
-    <div class="card-head">
-      <div><h2>How fast exploitation follows publication</h2><div class="sub" id="hist-sub">Share of KEV entries by days from CVE publication to KEV addition</div></div>
-      <div class="legend"><span><i style="background:var(--series-edge)"></i>Edge</span><span><i style="background:var(--series-other)"></i>Other</span></div>
+  <section class="panel span-4">
+    <div class="panel-head">
+      <h2>Device class</h2><span class="hint">edge KEV entries</span>
+      <div class="tools"><button class="btn-link" data-table="t-cats" aria-pressed="false">Table</button></div>
     </div>
-    <div class="chart-box"><canvas id="c-hist" role="img" aria-label="Days from publication to KEV, edge vs other"></canvas></div>
-    <button class="toggle-table" data-table="t-hist">Show table</button>
-    <div class="data-table table-scroll" id="t-hist" hidden></div>
-  </div>
-  <div class="card">
-    <h2>Time to exploitation by edge vendor</h2>
-    <div class="sub">CVEs published since KEV launch (Nov 2021), vendors with at least 2 entries</div>
-    <div class="table-scroll" id="t-vendor-timing"></div>
-  </div>
-</section>
+    <div class="panel-body"><div class="chart"><canvas id="c-cats" role="img" aria-label="Edge KEV entries by device class"></canvas></div></div>
+    <div class="scroll" id="t-cats" hidden></div>
+  </section>
 
-<section class="card" style="margin-bottom:16px">
-  <div class="card-head">
-    <div><h2>Latest edge additions to KEV</h2><div class="sub">Most recent first</div></div>
-  </div>
-  <div class="table-scroll" id="t-recent"></div>
-</section>
+  <section class="panel span-5">
+    <div class="panel-head">
+      <h2>Vendors</h2><span class="hint">top 15 by edge KEV entries</span>
+      <div class="tools"><button class="btn-link" data-table="t-vendors" aria-pressed="false">Table</button></div>
+    </div>
+    <div class="panel-body"><div class="chart tall"><canvas id="c-vendors" role="img" aria-label="Edge KEV entries by vendor"></canvas></div></div>
+    <div class="scroll capped" id="t-vendors" hidden></div>
+  </section>
 
-<section class="card">
-  <div class="card-head">
-    <div><h2>Training data readiness</h2><div class="sub">Week 1 checkpoint: enough labeled edge CVEs to train on?</div></div>
-    <span class="pill" id="rules-version"></span>
-  </div>
-  <div class="ready-grid" id="ready-stats"></div>
-  <div id="ready-callout"></div>
-  <div class="table-scroll" id="t-labels" style="margin-top:12px"></div>
-</section>
+  <section class="panel span-7">
+    <div class="panel-head">
+      <h2>Publication → exploitation</h2><span class="hint" id="hist-hint">share of entries by days to KEV</span>
+      <div class="tools">
+        <div class="key"><span><i style="background:var(--edge)"></i>Edge</span><span><i style="background:var(--other)"></i>Other</span></div>
+        <button class="btn-link" data-table="t-hist" aria-pressed="false">Table</button>
+      </div>
+    </div>
+    <div class="panel-body"><div class="chart tall"><canvas id="c-hist" role="img" aria-label="Days from publication to KEV, edge vs other"></canvas></div></div>
+    <div class="scroll" id="t-hist" hidden></div>
+  </section>
+
+  <section class="panel span-5">
+    <div class="panel-head"><h2>Exploitation tempo by vendor</h2><span class="hint">CVEs published since Nov 2021</span></div>
+    <div class="panel-body flush scroll capped" id="t-vendor-timing"></div>
+  </section>
+
+  <section class="panel span-7">
+    <div class="panel-head"><h2>Latest edge additions</h2><span class="hint">KEV feed, newest first</span></div>
+    <div class="panel-body flush scroll capped" id="t-recent"></div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head">
+      <h2>Training data readiness</h2><span class="hint">Week 1 checkpoint: enough labeled edge CVEs to train on</span>
+      <div class="tools"><span class="tag" id="rules-version"></span></div>
+    </div>
+    <div class="stats" id="ready-stats"></div>
+    <div id="ready-callout"></div>
+    <div class="scroll" id="t-labels"></div>
+  </section>
+</div>
 {% endblock %}
 {% block scripts %}
 <script src="/static/vendor/chart.umd.min.js"></script>
