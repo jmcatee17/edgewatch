@@ -1,0 +1,53 @@
+"""Settings, read from environment variables (or a .env file in the project root)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv() -> None:
+    env = ROOT / ".env"
+    if not env.exists():
+        return
+    for line in env.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
+
+def _date(name: str, default: str) -> date:
+    return date.fromisoformat(os.environ.get(name, default))
+
+
+@dataclass(frozen=True)
+class Settings:
+    db_path: Path = Path(os.environ.get("EDGEWATCH_DB", ROOT / "data" / "edgewatch.db"))
+    nvd_api_key: str | None = os.environ.get("NVD_API_KEY") or None
+    user_agent: str = os.environ.get("EDGEWATCH_USER_AGENT", "edgewatch/0.1 (research project)")
+
+    # KEV launched 2021-11-03 seeded with ~290 older CVEs. Only CVEs published
+    # after launch get labels, so the seed list can't leak into training.
+    kev_launch: date = _date("EDGEWATCH_KEV_LAUNCH", "2021-11-03")
+    nvd_backfill_start: date = _date("EDGEWATCH_BACKFILL_START", "2021-11-01")
+
+    # Label windows (days from publication to KEV addition) to compare in Week 1.
+    label_windows: tuple[int, ...] = (30, 60, 90)
+
+    # The model sees each CVE as it looked this many days after publication.
+    snapshot_grace_days: int = int(os.environ.get("EDGEWATCH_SNAPSHOT_GRACE_DAYS", "1"))
+
+    # Time-based splits (by publication date). Never split randomly.
+    train_end: date = _date("EDGEWATCH_TRAIN_END", "2024-12-31")
+    val_end: date = _date("EDGEWATCH_VAL_END", "2025-06-30")
+    test_end: date = _date("EDGEWATCH_TEST_END", "2026-06-30")
+
+
+settings = Settings()

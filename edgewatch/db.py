@@ -1,0 +1,202 @@
+"""SQLite storage. WAL mode lets the dashboard read while the daily job writes.
+
+List-valued columns (CPEs, CWEs, references) are stored as JSON text.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from .config import settings
+
+SCHEMA = """
+-- One row per CVE, as it looks now. Never feed *_current columns to a model:
+-- NVD adds exploit references and KEV notes after the fact.
+CREATE TABLE IF NOT EXISTS cves (
+    cve_id              TEXT PRIMARY KEY,
+    published           TEXT NOT NULL,          -- ISO timestamp, UTC
+    last_modified       TEXT,
+    source              TEXT NOT NULL,          -- nvd | cvelist
+    vuln_status         TEXT,
+    assigner            TEXT,
+    vendor              TEXT,                   -- best display vendor
+    product             TEXT,                   -- best display product
+    cpe_pairs           TEXT,                   -- JSON [[vendor, product], ...] (vulnerable CPEs)
+    cna_affected        TEXT,                   -- JSON [[vendor, product], ...]
+    description_current TEXT,
+    cvss_version        TEXT,
+    cvss_score          REAL,
+    cvss_vector         TEXT,
+    cvss_severity       TEXT,
+    cwe_ids             TEXT,                   -- JSON list
+    references_current  TEXT,                   -- JSON list of URLs
+    is_edge             INTEGER NOT NULL DEFAULT 0,
+    edge_vendor         TEXT,
+    edge_category       TEXT,
+    edge_rule           TEXT,                   -- cpe | cna_affected | kev | description
+    ingested_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_cves_published ON cves(published);
+CREATE INDEX IF NOT EXISTS ix_cves_edge ON cves(is_edge, published);
+
+-- What the model is allowed to see: the CVE as of publication + grace days.
+CREATE TABLE IF NOT EXISTS cve_snapshots (
+    cve_id          TEXT PRIMARY KEY REFERENCES cves(cve_id),
+    as_of           TEXT NOT NULL,
+    description     TEXT,
+    reference_urls  TEXT,                       -- JSON list
+    cvss_version    TEXT,
+    cvss_vector     TEXT,
+    cwe_ids         TEXT,                       -- JSON list
+    snapshot_source TEXT NOT NULL,              -- nvd_history | cvelist_initial | current_fallback
+    n_changes_used  INTEGER,
+    built_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kev (
+    cve_id             TEXT PRIMARY KEY,
+    vendor_project     TEXT,
+    product            TEXT,
+    vulnerability_name TEXT,
+    date_added         TEXT NOT NULL,            -- YYYY-MM-DD
+    short_description  TEXT,
+    required_action    TEXT,
+    due_date           TEXT,
+    known_ransomware   TEXT,
+    cwes               TEXT,
+    notes              TEXT,
+    catalog_version    TEXT,
+    is_edge            INTEGER NOT NULL DEFAULT 0,
+    edge_vendor        TEXT,
+    edge_category      TEXT,
+    edge_rule          TEXT,
+    ingested_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_kev_added ON kev(date_added);
+
+-- EPSS as it stood around publication (the fair baseline), not today's score.
+CREATE TABLE IF NOT EXISTS epss_at_publication (
+    cve_id        TEXT PRIMARY KEY,
+    score_date    TEXT NOT NULL,
+    epss          REAL NOT NULL,
+    percentile    REAL,
+    model_version TEXT,
+    fetched_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS labels (
+    cve_id         TEXT PRIMARY KEY,
+    published      TEXT NOT NULL,               -- YYYY-MM-DD
+    is_edge        INTEGER NOT NULL,
+    kev_date_added TEXT,
+    days_to_kev    INTEGER,
+    label_30       INTEGER,                     -- 1 / 0 / NULL (window still open)
+    label_60       INTEGER,
+    label_90       INTEGER,
+    split          TEXT NOT NULL,               -- train | val | test | live
+    built_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_labels_split ON labels(split, is_edge);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    job         TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    status      TEXT NOT NULL,                  -- running | ok | error
+    records     INTEGER,
+    message     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def j(value) -> str | None:
+    return None if value is None else json.dumps(value)
+
+
+def unj(value: str | None, default=None):
+    return default if value is None else json.loads(value)
+
+
+def _connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
+    path = Path(path)
+    if readonly:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30, check_same_thread=False)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+@contextmanager
+def connect(path: Path | None = None, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+    conn = _connect(path or settings.db_path, readonly)
+    try:
+        yield conn
+        if not readonly:
+            conn.commit()
+    except Exception:
+        if not readonly:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(path: Path | None = None) -> None:
+    with connect(path) as conn:
+        conn.executescript(SCHEMA)
+
+
+def get_state(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM pipeline_state WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO pipeline_state(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+@contextmanager
+def track_run(job: str, path: Path | None = None):
+    """Record a job in pipeline_runs. Yields a dict; set result['records'] / ['message']."""
+    with connect(path) as conn:
+        run_id = conn.execute(
+            "INSERT INTO pipeline_runs(job, started_at, status) VALUES (?, ?, 'running')",
+            (job, utcnow()),
+        ).lastrowid
+    result: dict = {"records": None, "message": None}
+    try:
+        yield result
+    except Exception as exc:
+        with connect(path) as conn:
+            conn.execute(
+                "UPDATE pipeline_runs SET finished_at=?, status='error', message=? WHERE run_id=?",
+                (utcnow(), f"{type(exc).__name__}: {exc}"[:2000], run_id),
+            )
+        raise
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE pipeline_runs SET finished_at=?, status='ok', records=?, message=? WHERE run_id=?",
+            (utcnow(), result["records"], result["message"], run_id),
+        )

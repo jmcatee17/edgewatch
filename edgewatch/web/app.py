@@ -1,0 +1,211 @@
+"""FastAPI app: JSON API under /api, server-rendered pages at /.
+
+The web app only reads. The pipeline writes; SQLite WAL lets both run at once.
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from .. import queries
+from ..config import settings
+from ..db import connect, init_db
+
+HERE = Path(__file__).parent
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()  # so a fresh install shows empty states instead of errors
+    yield
+
+
+app = FastAPI(title="EdgeWatch", version="0.1.0", lifespan=lifespan,
+              description="Edge-device exploitation early warning: data, predictions, accuracy.")
+app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+templates = Jinja2Templates(directory=HERE / "templates")
+
+Period = Literal["all", "24m", "12m", "6m"]
+
+
+def db():
+    with connect(readonly=True) as conn:
+        yield conn
+
+
+def since_for(period: Period) -> str | None:
+    months = {"24m": 24, "12m": 12, "6m": 6}.get(period)
+    return (date.today() - timedelta(days=round(months * 30.44))).isoformat() if months else None
+
+
+# ------------------------------------------------------------ response models
+
+class Health(BaseModel):
+    status: str
+    db_path: str
+    kev_catalog_version: str | None
+    last_ok_runs: dict[str, str | None]
+
+
+class Summary(BaseModel):
+    since: str | None
+    kev_total: int
+    kev_edge: int
+    edge_share: float | None
+    edge_ransomware: int
+    edge_median_days_to_kev: float | None
+    edge_within_30d_share: float | None
+    edge_days_sample: int
+
+
+class MonthRow(BaseModel):
+    month: str
+    edge: int
+    non_edge: int
+
+
+class CountRow(BaseModel):
+    name: str | None
+    count: int
+    ransomware: int | None
+
+
+class HistogramSeries(BaseModel):
+    n: int
+    counts: list[int]
+    shares: list[float]
+
+
+class Histogram(BaseModel):
+    buckets: list[str]
+    series: dict[str, HistogramSeries]
+
+
+class VendorTiming(BaseModel):
+    vendor: str
+    n: int
+    median_days: float
+    within_30d_share: float
+    zero_day_share: float
+
+
+class KevRow(BaseModel):
+    cve_id: str
+    date_added: str
+    vendor: str | None
+    product: str | None
+    vulnerability_name: str | None
+    edge_category: str | None
+    known_ransomware: str | None
+    published: str | None
+    days_to_kev: int | None
+    cvss_score: float | None
+
+
+class LabelRow(BaseModel):
+    window_days: int
+    split: str
+    is_edge: int
+    total: int
+    positives: int | None
+    negatives: int | None
+    pending: int | None
+
+
+class DatasetSummary(BaseModel):
+    rules_version: str
+    label_windows: list[int]
+    splits: dict[str, str]
+    cves_total: int
+    cves_nvd: int
+    edge_in_scope: int
+    tagger_recall: float | None
+    tagger_recall_n: int
+    snapshots: dict[str, int]
+    epss_scored: int
+    labels: list[LabelRow]
+
+
+# ------------------------------------------------------------ API
+
+@app.get("/api/health", response_model=Health, tags=["system"])
+def health(conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return Health(status="ok", db_path=str(settings.db_path),
+                  kev_catalog_version=lu["kev_catalog_version"], last_ok_runs=lu["jobs"])
+
+
+@app.get("/api/landscape/summary", response_model=Summary, tags=["landscape"])
+def landscape_summary(period: Period = "all", conn=Depends(db)):
+    return queries.summary(conn, since_for(period))
+
+
+@app.get("/api/trends/kev", tags=["landscape"],
+         response_model=list[MonthRow] | list[CountRow])
+def kev_trends(group_by: Literal["month", "vendor", "category"] = "month",
+               period: Period = "all", edge_only: bool = True,
+               limit: int = Query(15, ge=1, le=100), conn=Depends(db)):
+    since = since_for(period)
+    if group_by == "month":
+        return queries.kev_by_month(conn, since)
+    return queries.kev_by(conn, group_by, since, edge_only, limit)
+
+
+@app.get("/api/trends/time-to-kev", response_model=Histogram, tags=["landscape"])
+def time_to_kev(period: Period = "all", conn=Depends(db)):
+    return queries.time_to_kev_histogram(conn, since_for(period))
+
+
+@app.get("/api/trends/time-to-kev/vendors", response_model=list[VendorTiming], tags=["landscape"])
+def time_to_kev_vendors(period: Period = "all", min_n: int = Query(2, ge=1), conn=Depends(db)):
+    return queries.time_to_kev_by_vendor(conn, since_for(period), min_n)
+
+
+@app.get("/api/kev/recent", response_model=list[KevRow], tags=["landscape"])
+def kev_recent(edge_only: bool = True, limit: int = Query(15, ge=1, le=200), conn=Depends(db)):
+    return queries.recent_kev(conn, edge_only, limit)
+
+
+@app.get("/api/dataset/summary", response_model=DatasetSummary, tags=["dataset"])
+def dataset(conn=Depends(db)):
+    return queries.dataset_summary(conn)
+
+
+# ------------------------------------------------------------ pages
+
+NAV = [
+    ("brief", "Today's brief", "Week 5"),
+    ("performance", "Model performance", "Week 2"),
+    ("landscape", "Threat landscape", None),
+    ("health", "System health", "Week 3"),
+]
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return RedirectResponse("/landscape")
+
+
+@app.get("/landscape", response_class=HTMLResponse, include_in_schema=False)
+def landscape_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "landscape.html", {
+        "nav": NAV, "active": "landscape",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/{page}", include_in_schema=False)
+def coming_soon(page: str):
+    for key, label, week in NAV:
+        if key == page and week:
+            raise HTTPException(404, f"{label} arrives in {week}.")
+    raise HTTPException(404)

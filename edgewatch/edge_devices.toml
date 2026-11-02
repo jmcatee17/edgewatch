@@ -1,0 +1,267 @@
+# Edge / perimeter device definition for EdgeWatch.
+#
+# This file IS the scope of the project: a CVE counts as "edge" when a vendor
+# below matches AND one of that vendor's product patterns matches.
+#
+# Matching works on normalized text: lowercase, every run of non-alphanumeric
+# characters turned into "_" (so "PAN-OS" -> "pan_os", "Adaptive Security
+# Appliance (ASA)" -> "adaptive_security_appliance_asa").
+#
+#   aliases   exact vendor keys, compared with punctuation removed
+#             ("Palo Alto Networks" -> "paloaltonetworks", CPE "tp-link" -> "tplink")
+#   names     tokens that identify the vendor inside free text (descriptions)
+#   patterns  regexes anchored at a token start; add "(_|$)" for a token end
+#   exclude   product regexes that veto a match (cameras, NAS boxes, clients)
+#
+# Categories: firewall_vpn, remote_access, router, adc_gateway,
+#             email_gateway, edge_mgmt (internet-exposed management planes)
+#
+# Change this file, then run `edgewatch tag` to re-tag the database.
+
+version = "2026-11-01"
+
+[[vendor]]
+name = "Fortinet"
+aliases = ["fortinet", "fortinetinc"]
+names = ["fortinet", "fortios", "fortigate", "fortiproxy"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["fortios", "fortigate", "fortiproxy", "fortisslvpn", "fortiswitchmanager"]
+  [[vendor.product]]
+  category = "adc_gateway"
+  patterns = ["fortiweb", "fortiadc"]
+  [[vendor.product]]
+  category = "email_gateway"
+  patterns = ["fortimail"]
+  [[vendor.product]]
+  category = "edge_mgmt"
+  patterns = ["fortimanager", "fortianalyzer"]
+
+[[vendor]]
+name = "Palo Alto Networks"
+aliases = ["paloaltonetworks", "paloalto"]
+names = ["palo_alto", "pan_os", "globalprotect"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["pan_os", "globalprotect"]
+
+[[vendor]]
+name = "Cisco"
+aliases = ["cisco", "ciscosystems", "ciscosystemsinc"]
+names = ["cisco"]
+exclude = ["anyconnect", "secure_client", "webex", "jabber"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["adaptive_security_appliance", "asa(_|$)", "firepower_threat_defense", "ftd(_|$)", "secure_firewall"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["ios(_xe|_xr)?(_|$)", "rv\\d+", "small_business_rv", "vpn_routers?", "isr\\d*(_|$)", "smart_install"]
+  [[vendor.product]]
+  category = "edge_mgmt"
+  patterns = ["catalyst_sd_wan", "sd_wan(_|$)", "sd_wan_manager", "sd_wan_vmanage", "vmanage"]
+  [[vendor.product]]
+  category = "email_gateway"
+  patterns = ["email_security_appliance", "secure_email_gateway", "asyncos_software_for_cisco_secure_email"]
+
+[[vendor]]
+name = "Ivanti"
+aliases = ["ivanti", "pulsesecure", "mobileiron"]
+names = ["ivanti", "pulse_secure", "mobileiron"]
+  [[vendor.product]]
+  category = "remote_access"
+  patterns = ["connect_secure", "pulse_connect_secure", "policy_secure", "neurons_for_zero_trust_access", "zero_trust_access"]
+  [[vendor.product]]
+  category = "adc_gateway"
+  patterns = ["virtual_traffic_manager", "vtm(_|$)"]
+  [[vendor.product]]
+  category = "edge_mgmt"
+  patterns = ["endpoint_manager_mobile", "epmm(_|$)", "cloud_services_appliance", "csa(_|$)", "sentry", "mobileiron_core"]
+
+[[vendor]]
+name = "Citrix"
+aliases = ["citrix", "citrixsystems", "netscaler"]
+names = ["citrix", "netscaler"]
+exclude = ["workspace", "sharefile", "virtual_apps", "storefront", "session_recording"]
+  [[vendor.product]]
+  category = "adc_gateway"
+  patterns = ["netscaler", "application_delivery_controller", "adc(_|$)", "gateway(_|$)", "sd_wan"]
+
+[[vendor]]
+name = "F5"
+aliases = ["f5", "f5networks", "f5inc"]
+names = ["f5", "big_ip"]
+  [[vendor.product]]
+  category = "adc_gateway"
+  patterns = ["big_ip"]
+  [[vendor.product]]
+  category = "edge_mgmt"
+  patterns = ["big_iq"]
+
+[[vendor]]
+name = "SonicWall"
+aliases = ["sonicwall", "sonicwallinc"]
+names = ["sonicwall", "sonicos"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["sonicos", "sma\\d*(_|$)", "secure_mobile_access", "secure_remote_access", "sra(_|$)", "ssl_vpn", "firewall"]
+  [[vendor.product]]
+  category = "email_gateway"
+  patterns = ["email_security"]
+
+[[vendor]]
+name = "Juniper"
+aliases = ["juniper", "junipernetworks"]
+names = ["juniper", "junos"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["junos", "srx\\d*", "session_smart_router"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["screenos", "netscreen"]
+
+[[vendor]]
+name = "Zyxel"
+aliases = ["zyxel", "zyxelcommunications"]
+names = ["zyxel"]
+exclude = ["nas\\d+", "nas(_|$)"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["usg", "atp\\d*(_|$)", "zywall", "vpn\\d+", "firewall"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["nbg\\d+", "vmg\\d+", "emg\\d+", "p_?660", "dsl_router", "dsl_cpe", "router"]
+
+[[vendor]]
+name = "NETGEAR"
+aliases = ["netgear", "netgearinc"]
+names = ["netgear"]
+exclude = ["readynas", "rn\\d+", "arlo", "prosafe", "switch"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["r\\d{3,}", "rax\\d+", "dgn\\d+", "wnr\\d+", "nighthawk", "rbr\\d+", "rbs\\d+", "orbi", "router"]
+
+[[vendor]]
+name = "D-Link"
+aliases = ["dlink", "dlinkcorporation"]
+names = ["d_link", "dlink"]
+exclude = ["dcs", "dns_?\\d+", "camera", "nas"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["dir_?\\d+", "dsl_?\\d+", "dwr_?\\d+", "dsr_?\\d+", "dva_?\\d+", "go_rt", "router"]
+
+[[vendor]]
+name = "TP-Link"
+aliases = ["tplink"]
+names = ["tp_link"]
+exclude = ["tapo", "camera", "kasa"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["archer", "tl_w?[er]r?\\d+", "er\\d{3,}", "omada", "router"]
+
+[[vendor]]
+name = "DrayTek"
+aliases = ["draytek"]
+names = ["draytek", "vigor"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["vigor"]
+
+[[vendor]]
+name = "MikroTik"
+aliases = ["mikrotik"]
+names = ["mikrotik", "routeros"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["routeros", "winbox"]
+
+[[vendor]]
+name = "Ubiquiti"
+aliases = ["ui", "ubiquiti", "ubiquitinetworks", "ubnt"]
+names = ["ubiquiti", "edgerouter"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["edgerouter", "edgeos", "edgemax", "unifi_(dream|security_gateway|gateway|os)"]
+
+[[vendor]]
+name = "Array Networks"
+aliases = ["arraynetworks"]
+names = ["array_networks", "arrayos"]
+  [[vendor.product]]
+  category = "remote_access"
+  patterns = ["arrayos", "array_ag", "ag_series", "vxag"]
+
+[[vendor]]
+name = "Sophos"
+aliases = ["sophos"]
+names = ["sophos"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["sfos", "xg_firewall", "firewall", "utm(_|$)", "cyberoam"]
+
+[[vendor]]
+name = "Check Point"
+aliases = ["checkpoint", "checkpointsoftware"]
+names = ["check_point"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["quantum", "security_gateway", "gaia", "mobile_access", "remote_access_vpn", "cloudguard_network"]
+
+[[vendor]]
+name = "Barracuda"
+aliases = ["barracuda", "barracudanetworks"]
+names = ["barracuda"]
+  [[vendor.product]]
+  category = "email_gateway"
+  patterns = ["email_security_gateway", "esg(_|$)"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["cloudgen"]
+
+[[vendor]]
+name = "WatchGuard"
+aliases = ["watchguard", "watchguardtechnologies"]
+names = ["watchguard"]
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["fireware", "firebox", "xtm"]
+
+[[vendor]]
+name = "Versa Networks"
+aliases = ["versa", "versanetworks"]
+names = ["versa"]
+  [[vendor.product]]
+  category = "edge_mgmt"
+  patterns = ["versa_director", "director", "concerto"]
+
+[[vendor]]
+name = "Linksys"
+aliases = ["linksys"]
+names = ["linksys"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["e\\d{3,}", "wrt", "ea\\d+", "velop", "router"]
+
+[[vendor]]
+name = "Tenda"
+aliases = ["tenda", "tendacn"]
+names = ["tenda"]
+exclude = ["camera"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["."]
+
+[[vendor]]
+name = "TOTOLINK"
+aliases = ["totolink"]
+names = ["totolink"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["."]
+
+[[vendor]]
+name = "Four-Faith"
+aliases = ["fourfaith"]
+names = ["four_faith"]
+  [[vendor.product]]
+  category = "router"
+  patterns = ["."]

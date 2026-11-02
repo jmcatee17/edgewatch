@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}EdgeWatch{% endblock %}</title>
+  <script>
+    try { const t = localStorage.getItem("ew-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%274%27 fill=%27%232a78d6%27/%3E%3Ccircle cx=%278%27 cy=%278%27 r=%273%27 fill=%27none%27 stroke=%27white%27 stroke-width=%271.6%27/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>EdgeWatch</div>
+    <nav class="nav" aria-label="Pages">
+      {% for key, label, week in nav %}
+        {% if week %}<span title="Arrives in {{ week }}">{{ label }}<small>{{ week }}</small></span>
+        {% else %}<a href="/{{ key }}" class="{{ 'active' if key == active }}">{{ label }}</a>{% endif %}
+      {% endfor %}
+    </nav>
+    <div class="meta">
+      {% if catalog %}KEV catalog {{ catalog }} · {% endif %}
+      {% if updated %}updated {{ updated[:16].replace('T', ' ') }} UTC{% else %}no data loaded yet{% endif %}
+    </div>
+    <button class="theme-btn" id="theme-btn" type="button" aria-label="Toggle dark mode">Theme</button>
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+  <footer>
+    Data: CISA Known Exploited Vulnerabilities catalog, NVD, CVE Program, FIRST EPSS.
+    API docs at <a href="/docs">/docs</a>.
+  </footer>
+  <script>
+    document.getElementById("theme-btn").addEventListener("click", () => {
+      const root = document.documentElement;
+      const dark = root.dataset.theme ? root.dataset.theme === "dark"
+                                      : matchMedia("(prefers-color-scheme: dark)").matches;
+      root.dataset.theme = dark ? "light" : "dark";
+      try { localStorage.setItem("ew-theme", root.dataset.theme); } catch (e) {}
+      window.dispatchEvent(new Event("themechange"));
+    });
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
