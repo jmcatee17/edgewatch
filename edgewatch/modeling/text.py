@@ -85,8 +85,13 @@ def _domains(urls, limit: int = 6) -> str:
     return ", ".join(seen[:limit]) or "none"
 
 
-def build_text(row) -> str:
-    """`row` is a row of modeling.data.load_frame (dict-like or namedtuple)."""
+def _trim(text: str, limit: int | None) -> str:
+    return text if not limit or len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " ..."
+
+
+def build_text(row, max_desc_chars: int | None = None) -> str:
+    """`row` is a row of modeling.data.load_frame (dict-like or namedtuple).
+    `max_desc_chars` trims very long descriptions (the LLM's context budget)."""
     get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
     vendor = get("edge_vendor") or get("vendor") or "unknown"
     product = get("product") or "unknown"
@@ -104,5 +109,5 @@ def build_text(row) -> str:
         f"Weakness: {weakness}",
         f"Vendor exploitation history: {history}",
         f"References: {_domains(get('reference_urls'))}",
-        f"Description: {(get('description') or '').strip()}",
+        f"Description: {_trim((get('description') or '').strip(), max_desc_chars)}",
     ])

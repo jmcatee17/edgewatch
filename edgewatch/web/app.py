@@ -193,6 +193,7 @@ class LeaderboardRow(BaseModel):
     data: dict
     metrics: dict | None
     top_features: list[dict] | None
+    vs_epss: dict | None = None
 
 
 @app.get("/api/models/leaderboard", response_model=list[LeaderboardRow], tags=["models"])

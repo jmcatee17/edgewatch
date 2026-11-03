@@ -147,6 +147,8 @@ edgewatch/
 │   │   ├── text.py              the day-one text both text models read
 │   │   ├── baselines.py         CVSS, EPSS, tabular gradient boosting
 │   │   ├── encoder.py           ModernBERT + classification head (Track A)
+│   │   ├── llm.py               LLM + LoRA via mlx-lm (Track B)
+│   │   ├── ensemble.py          rank-average ensembles of stored scores
 │   │   ├── metrics.py           the scoring code
 │   │   └── runner.py            fit → score → grade → register
 │   └── web/
@@ -157,6 +159,7 @@ edgewatch/
     ├── test_pipeline.py         tagging, parsing, snapshots, labels, sampling, migrations, CNA fallback
     ├── test_modeling.py         CVSS math, metrics, ties, bootstrap, tabular baseline
     ├── test_encoder.py          text rendering; end-to-end encoder run with a tiny model
+    ├── test_llm.py              paired comparison, ensembles, end-to-end LoRA with a tiny Llama
     └── test_api.py              API contracts on a seeded database
 ```
 
@@ -628,9 +631,10 @@ realistic.
 **Saving:** `after_register` writes `models/<name>-run<id>/`: weights
 (`save_pretrained`), tokenizer, and `edgewatch.json` with the parameters.
 
-**Dependencies:** `pip install -e ".[encoder]"` installs `torch>=2.3` and
-`transformers>=4.48,<5` (pinned below 5, which requires torch ≥ 2.6 and changes
-APIs). They are imported lazily, so the rest of the project works without them.
+**Dependencies:** `pip install -e ".[encoder]"` installs `torch>=2.6` and
+`transformers>=5` (the same transformers major version `mlx-lm` needs, so both
+tracks share one environment). They are imported lazily, so the rest of the
+project works without them.
 
 **First results** (3 epochs, ~24 min on an M4 Pro, ~1.3 steps/s): best epoch 2
 by dev AP (0.145 → 0.233 → 0.218, with training loss falling to 0.007 by
@@ -638,11 +642,61 @@ epoch 3, i.e. memorization); validation recall @10% 36% (15–60%), recall @20%
 64%, average precision 29%. That run's training data predated the CNA fallback;
 re-runs on clean data are in progress.
 
-### 11.6 Track B (planned): LLM with LoRA
+### 11.6 Track B: LLM with LoRA (`modeling/llm.py`)
 
-Qwen2.5-3B (7B if it helps) fine-tuned with LoRA in `mlx-lm`, reading the same
-text and answering "Yes"/"No"; score = probability of "Yes". Same interface,
-same registry, same grading.
+**Model:** a 4-bit instruction-tuned chat LLM run with Apple MLX through `mlx-lm`.
+The default is `mlx-community/Llama-3.2-3B-Instruct-4bit` (Meta, US). Any MLX chat
+model can be passed with `--base`; Microsoft's Phi-4-mini (MIT license) is the
+suggested alternate. Qwen was considered and avoided for provenance reasons
+(PRC-origin models are restricted in many US government settings).
+
+**Prompt** (`llm.messages`): a system message ("You are a vulnerability
+intelligence analyst ..."), then a user message with `build_text(row, max_desc_chars=1500)`
+and the question *"Will CISA add this vulnerability to its Known Exploited
+Vulnerabilities catalog within 30 days of publication? Answer Yes or No."* The
+training target is an assistant message `Yes` or `No`.
+
+**Training (`fit`)**
+1. `fit_dev_split` (shared with the encoder): fit part and a 3-month dev slice.
+2. `train.jsonl`: `iters × batch_size` chat examples drawn with the same class-balanced
+   sampler as the encoder (`pos_share` 20%, negatives by sample weight). `valid.jsonl`:
+   dev positives plus 100 negatives, used only for mlx-lm's loss report.
+3. A JSON config (valid YAML) for `mlx_lm lora`: LoRA rank 8, scale 20, dropout 0, on
+   the top 16 layers; AdamW, learning rate 1e-4; `mask_prompt: true`, so only the
+   answer tokens contribute to the loss; a checkpoint every `iters / checkpoints` steps.
+4. `python -m mlx_lm lora -c config` runs in a **subprocess**. Its own process means
+   training memory is fully released before scoring. Progress lines are relayed to the log.
+5. **Checkpoint choice:** each saved checkpoint is loaded and scored on the dev slice
+   (all dev positives + 400 sampled negatives); the best average precision wins. It's
+   copied to `best/` and recorded in `train_log` and `params.best_iter`.
+
+**Scoring (`_log_odds`, `score`)**
+- The prompt is rendered with `tokenizer.apply_chat_template(messages[:-1],
+  add_generation_prompt=True)`, exactly the prefix mlx-lm masked during training.
+- One forward pass per prompt, in length-sorted batches of 8 with right padding.
+  Causal attention never looks ahead, so padding can't change earlier positions.
+- Log-odds = logit("Yes") − logit("No") at the last prompt position (the first answer
+  token; the log-sum-exp cancels), plus the same prior correction as the encoder;
+  score = sigmoid.
+- `core_only = True`: only graded (core edge) rows are scored; others are NaN.
+
+**Saving:** `after_register` copies the best adapter (~20 MB) and `edgewatch.json`
+to `models/<name>-run<id>/` and deletes the generated training files. The base model
+stays in the Hugging Face cache.
+
+**Note on chat templates:** Llama 3.x templates insert a "Today Date" into the system
+header. Training and scoring render the template the same way, so it's consistent
+within a run; the model has no reason to rely on it.
+
+### 11.7 Ensembles (`modeling/ensemble.py`)
+
+An `EnsembleModel` has no training. It reads each member's stored scores from
+`predictions` for the split being graded and averages **percentile ranks**
+(`--method rank`, the default, robust to different scales) or raw probabilities
+(`--method mean`). Members are resolved from model names (latest run) or run ids;
+an ensemble can include other ensembles. Rows a member never scored get the lowest
+rank. `core_only = True`, so ranks are computed among graded rows. For a `--final`
+ensemble, every member needs test-split scores.
 
 ---
 
@@ -663,6 +717,7 @@ label window has closed**. Unscored rows (NaN) rank last.
 | Catch curve | Recall at 60 budgets from 1% to 100% |
 | Lead time | For exploited CVEs in the top 10%: KEV date − (publication + 1 day). Reported as caught, warned (> 0 days), zero-day (≤ 0) and median days of warning |
 | Calibration | Brier score and a 5-bin reliability table, for probabilistic models only, on scored rows |
+| **vs EPSS (paired)** | Difference in recall @10% vs EPSS on the **same** resampled weeks (500 resamples), with its 90% range and the share of resamples where the model is better. Computed by the leaderboard from stored predictions (`runner.vs_reference`, cached per process) |
 | 90% ranges | Bootstrap over **whole weeks** (500 resamples): recall @10% and average precision |
 
 **Ties are split fairly.** `_expected_hits` walks groups of equal scores; when the
@@ -685,14 +740,20 @@ Why recall at a budget rather than "top 10 per week": core edge arrives at only
 
 ### 12.4 Current leaderboard (validation: 298 core edge CVEs, 14 exploited)
 
-| Model | Recall @10% | 90% range | Recall @20% | Avg precision |
-|---|---|---|---|---|
-| CVSS | 49% | 17–70% | 64% | 15% |
-| EPSS | 43% | 11–68% | 56% | 31% |
-| Encoder (first run) | 36% | 15–60% | 64% | 29% |
-| Tabular | 21% | 9–45% | 43% | 12% |
+| Model | Recall @10% | Avg precision | vs EPSS, paired (90% range) |
+|---|---|---|---|
+| Encoder ensemble + EPSS | 50% | 38% | +7 (−12 to +23) |
+| Encoder, lr 1e-5, seed 0 | 50% | 34% | +7 (−23 to +44) |
+| CVSS | 49% | 15% | +6 (−35 to +41) |
+| Encoder ensemble (4 runs) | 43% | 35% | +0 (−26 to +40) |
+| Encoder, lr 1e-5, seeds 1 and 2 | 43% | 30%, 23% | +0 |
+| EPSS | 43% | 31% | reference |
+| Tabular | 21% | 12% | −21 (−42 to +20) |
 
-With 14 positives, one CVE moves recall by about 7 points; all ranges overlap.
+Seed reruns showed the 50% single-encoder result was partly luck (typical ≈ 43%).
+The encoder and EPSS catch largely different exploited CVEs (3 both, 3 each alone,
+5 neither), which is why combining them helps. No paired range is entirely above
+zero yet: validation alone can't separate these models.
 
 ---
 
@@ -720,7 +781,7 @@ With 14 positives, one CVE moves recall by about 7 points; all ranges overlap.
 | `GET /api/trends/time-to-kev/vendors` | `period`, `min_n` | Per-vendor median days, share ≤30 days, zero-day share |
 | `GET /api/kev/recent` | `edge_only`, `limit` | Latest KEV additions with days after publication and CVSS |
 | `GET /api/dataset/summary` | | Counts, tagger recall, snapshot/EPSS coverage, label table |
-| `GET /api/models/leaderboard` | `split` = val, test | Latest run per model name with full metrics |
+| `GET /api/models/leaderboard` | `split` = val, test | Latest run per model name with full metrics and `vs_epss` (paired comparison) |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -806,6 +867,8 @@ shows test only after a `--final` run.
 | `status` | | Counts, checkpoint table, recent runs |
 | `evaluate` | `--models`, `--final` | Train and grade baselines |
 | `train-encoder` | `--name --base --epochs --lr --batch-size --max-len --pos-share --train-from --seed --device --limit --final` | Track A |
+| `train-llm` | `--name --base --iters --batch-size --lr --rank --num-layers --max-seq-len --pos-share --checkpoints --train-from --seed --limit --grad-checkpoint --final` | Track B |
+| `ensemble` | `--name --members --weights --method --final` | Combine stored scores |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -820,7 +883,7 @@ database (except for `serve`), and dispatches with a `match` statement to
 ## 16. Testing
 
 ```bash
-pytest -q          # 59 tests; encoder tests skip if torch/transformers are missing
+pytest -q          # 65 tests; encoder/LLM tests skip if torch, transformers or mlx are missing
 ```
 
 | File | Covers |
@@ -828,6 +891,7 @@ pytest -q          # 59 tests; encoder tests skip if torch/transformers are miss
 | `test_pipeline.py` | Edge matching (positive and negative cases, description fallback, structured-over-text priority); NVD and CVE List parsing (no `cisa*` fields, ADP ignored, bucket URLs); snapshot replay excluding later changes; label rules (windows, zero-days, pending, pre-launch, gap-fills, rejected, splits); NVD-over-cvelist precedence; segments and stable sampling with weights; schema migration defaults; automatic label rebuild; CNA upgrade logic and scope; EPSS batch splitting |
 | `test_modeling.py` | CVSS v3.1/v2 scores against known vectors; NaN handling; recall at budget (perfect, random, fair ties); average precision; calibration; lead time; bootstrap; core-only and open-window filtering; unscored rows rank last; tabular baseline learns a planted signal |
 | `test_encoder.py` | Text rendering (no EPSS or label, missing values); **end-to-end training** with a tiny randomly initialized ModernBERT and a locally built tokenizer (no download): trains, scores in (0,1), learns a planted signal, saves; dev-slice positive check |
+| `test_llm.py` | Paired bootstrap (detects a clearly better model; zero for identical ones); ensemble rank averaging, weights, missing scores, clear errors; prompt structure; **end-to-end LoRA** with a tiny 2-layer Llama built locally: mlx-lm trains, both checkpoints compared on dev, Yes/No scoring, adapter saved, training files cleaned |
 | `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the

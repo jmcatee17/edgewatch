@@ -7,3 +7,4 @@ data/*.log
 .pytest_cache/
 models/
 data/preview_runs.json
+data/*.md5

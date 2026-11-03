@@ -93,14 +93,55 @@ def _train_encoder(args) -> None:
                          batch_size=args.batch_size, max_len=args.max_len, pos_share=args.pos_share,
                          train_from=args.train_from, seed=args.seed, device=args.device, limit=args.limit)
     r = fit_and_register(model, df, info, final=args.final)
+    _print_result(r, f"best epoch {model.params['best_epoch']} of {args.epochs} "
+                     f"(chosen on the dev slice), {model.params['minutes']} min")
+
+
+def _print_result(r: dict, extra: str = "") -> None:
     m = r["val"]
     ci = (m.get("ci") or {}).get("recall_at_10pct")
-    print(f"\n{args.name} (run #{r['run_id']}), validation core edge, {m['positives']} exploited of {m['n']:,}:")
-    print(f"  recall@10%   {m['recall_at_10pct'] * 100:5.1f}%" + (f"   90% range {ci[0] * 100:.0f}-{ci[1] * 100:.0f}%" if ci else ""))
-    print(f"  recall@20%   {m['recall_at_20pct'] * 100:5.1f}%")
-    print(f"  avg precision {m['avg_precision'] * 100:4.1f}%")
-    print(f"  best epoch {model.params['best_epoch']} of {args.epochs} (chosen on the dev slice), {model.params['minutes']} min")
-    print("\nCompare on the dashboard's Model performance page, or with `edgewatch evaluate`.")
+    print(f"\n{r['model']} (run #{r['run_id']}), validation core edge, {m['positives']} exploited of {m['n']:,}:")
+    print(f"  recall@10%    {m['recall_at_10pct'] * 100:5.1f}%" + (f"   90% range {ci[0] * 100:.0f}-{ci[1] * 100:.0f}%" if ci else ""))
+    print(f"  recall@20%    {m['recall_at_20pct'] * 100:5.1f}%")
+    print(f"  avg precision {m['avg_precision'] * 100:5.1f}%")
+    if extra:
+        print("  " + extra)
+    from .db import connect
+    from .modeling.runner import leaderboard
+    with connect(readonly=True) as conn:
+        row = next((x for x in leaderboard(conn) if x["run_id"] == r["run_id"]), None)
+    vs = row and row.get("vs_epss")
+    if vs:
+        print(f"  vs EPSS       {vs['diff'] * 100:+5.1f} pts recall@10%   90% range {vs['range'][0] * 100:+.0f} to "
+              f"{vs['range'][1] * 100:+.0f}   (better in {vs['p_better'] * 100:.0f}% of resamples)")
+    print("\nCompare on the dashboard's Model performance page.")
+
+
+def _train_llm(args) -> None:
+    try:
+        import mlx_lm  # noqa: F401
+    except ImportError:
+        raise SystemExit('missing library: run  pip install -e ".[llm]"')
+    from .modeling.llm import LLMModel
+    from .modeling.runner import fit_and_register, load_dataset
+    df, info = load_dataset()
+    model = LLMModel(name=args.name, base=args.base, iters=args.iters, batch_size=args.batch_size, lr=args.lr,
+                     rank=args.rank, num_layers=args.num_layers, max_seq_len=args.max_seq_len,
+                     pos_share=args.pos_share, checkpoints=args.checkpoints, train_from=args.train_from,
+                     seed=args.seed, limit=args.limit, grad_checkpoint=args.grad_checkpoint)
+    r = fit_and_register(model, df, info, final=args.final)
+    _print_result(r, f"best checkpoint: iter {model.params['best_iter']} of {args.iters} "
+                     f"(chosen on the dev slice), {model.params['minutes']} min")
+
+
+def _ensemble(args) -> None:
+    from .modeling.ensemble import EnsembleModel
+    from .modeling.runner import fit_and_register, load_dataset
+    weights = [float(x) for x in args.weights.split(",")] if args.weights else None
+    model = EnsembleModel(args.name, args.members.split(","), weights, args.method)
+    df, info = load_dataset()
+    r = fit_and_register(model, df, info, final=args.final)
+    _print_result(r, "members: " + ", ".join(model.members))
 
 
 def _show_text(cve_ids: list[str]) -> None:
@@ -149,6 +190,29 @@ def main(argv: list[str] | None = None) -> None:
     te.add_argument("--device", help="mps | cpu | cuda (default: best available)")
     te.add_argument("--limit", type=int, help="smoke test: all positives + this many rows in total")
     te.add_argument("--final", action="store_true", help="ALSO score the test split (once, at the end)")
+    tl = sub.add_parser("train-llm", help="Week 3 Track B: LoRA fine-tune an LLM (MLX) to answer Yes/No, grade on validation")
+    tl.add_argument("--name", default="llm", help="leaderboard name, e.g. llm-llama3b")
+    tl.add_argument("--base", default="mlx-community/Llama-3.2-3B-Instruct-4bit", help="MLX model id or local path")
+    tl.add_argument("--iters", type=int, default=600, help="training steps")
+    tl.add_argument("--batch-size", type=int, default=4)
+    tl.add_argument("--lr", type=float, default=1e-4)
+    tl.add_argument("--rank", type=int, default=8, help="LoRA rank")
+    tl.add_argument("--num-layers", type=int, default=16, help="top layers that get LoRA adapters (-1 = all)")
+    tl.add_argument("--max-seq-len", type=int, default=768)
+    tl.add_argument("--pos-share", type=float, default=0.2)
+    tl.add_argument("--checkpoints", type=int, default=3, help="checkpoints compared on the dev slice")
+    tl.add_argument("--train-from", help="only train on CVEs published on/after this date")
+    tl.add_argument("--seed", type=int, default=0)
+    tl.add_argument("--limit", type=int, help="smoke test: all positives + this many rows in total")
+    tl.add_argument("--grad-checkpoint", action="store_true", help="less memory, slower")
+    tl.add_argument("--final", action="store_true", help="ALSO score the test split (once, at the end)")
+    en = sub.add_parser("ensemble", help="combine trained models' stored scores (no training)")
+    en.add_argument("--name", required=True, help="leaderboard name, e.g. encoder-ens")
+    en.add_argument("--members", required=True, help="comma-separated model names (latest run) or run ids")
+    en.add_argument("--weights", help="comma-separated weights, one per member (default equal)")
+    en.add_argument("--method", default="rank", choices=["rank", "mean"],
+                    help="rank: average percentile ranks (default); mean: average probabilities")
+    en.add_argument("--final", action="store_true", help="ALSO score the test split (members need test scores)")
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
@@ -191,6 +255,10 @@ def main(argv: list[str] | None = None) -> None:
             _evaluate(args.models.split(","), args.final)
         case "train-encoder":
             _train_encoder(args)
+        case "train-llm":
+            _train_llm(args)
+        case "ensemble":
+            _ensemble(args)
         case "show-text":
             _show_text(args.cve_ids)
         case "daily":

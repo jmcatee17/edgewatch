@@ -21,13 +21,13 @@ from __future__ import annotations
 import logging
 import math
 import time
-from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from ..config import ROOT
+from .data import fit_dev_split, prior_shift, sampling_probs
 from .metrics import average_precision
 from .text import build_text
 
@@ -44,10 +44,6 @@ def pick_device(requested: str | None = None):
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
-
-
-def _logit(p: float) -> float:
-    return math.log(p / (1 - p))
 
 
 class EncoderModel:
@@ -115,17 +111,7 @@ class EncoderModel:
         torch.manual_seed(self.seed)
         rng = np.random.default_rng(self.seed)
         self.device = pick_device(self.requested_device)
-        train = train[train["label"].notna()].copy()
-        if self.train_from:
-            train = train[train["published"] >= pd.Timestamp(self.train_from).date()]
-        if self.limit:   # quick smoke runs: keep every positive, sample negatives
-            pos, neg = train[train.label == 1], train[train.label == 0]
-            train = pd.concat([pos, neg.sample(min(len(neg), max(self.limit - len(pos), 0)),
-                                               random_state=self.seed)])
-        cutoff = max(train["published"]) - timedelta(days=int(self.dev_months * 30.44))
-        fit_df, dev_df = train[train["published"] <= cutoff], train[train["published"] > cutoff]
-        if fit_df["label"].sum() == 0 or dev_df["label"].sum() == 0:
-            raise RuntimeError("need positives in both the fit and dev slices; widen dev_months or train_from")
+        fit_df, dev_df = fit_dev_split(train, self.dev_months, self.train_from, self.limit, self.seed)
 
         log.info("encoder: %s on %s | fit %d rows (%d exploited), dev %d rows (%d exploited)",
                  self.base, self.device, len(fit_df), int(fit_df.label.sum()), len(dev_df), int(dev_df.label.sum()))
@@ -137,14 +123,9 @@ class EncoderModel:
         y = fit_df["label"].to_numpy(np.float32)
         w = fit_df["sample_weight"].to_numpy(np.float64)
 
-        # Sampling probabilities: positives share `pos_share` of draws; within each
-        # class, rows are drawn in proportion to their sample weight.
-        probs = np.where(y == 1, self.pos_share * w / w[y == 1].sum(),
-                         (1 - self.pos_share) * w / w[y == 0].sum())
-        probs /= probs.sum()
-        # Undo the oversampling in the output probabilities.
-        true_rate = w[y == 1].sum() / w.sum()
-        self.logit_shift = _logit(true_rate) - _logit(self.pos_share)
+        # Class-balanced draws, then undo the oversampling in the output probabilities.
+        probs = sampling_probs(y, w, self.pos_share)
+        self.logit_shift = prior_shift(y, w, self.pos_share)
 
         steps_per_epoch = math.ceil(len(fit_df) / self.batch_size)
         total = steps_per_epoch * self.epochs

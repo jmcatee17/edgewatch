@@ -10,13 +10,16 @@ import json
 import logging
 import sqlite3
 
+from datetime import timedelta
+
 import numpy as np
+import pandas as pd
 
 from ..config import settings
 from ..db import connect, utcnow
 from .baselines import BASELINES
 from .data import coverage, load_frame
-from .metrics import evaluate
+from .metrics import evaluate, paired_bootstrap
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +55,13 @@ def fit_and_register(model, df, info: dict, final: bool = False) -> dict:
     metrics, preds = {"val": None, "test": None}, {}
     for split in (["val", "test"] if final else ["val"]):
         part = df[df["split"] == split].reset_index(drop=True)
-        scores = model.score(part)
+        if getattr(model, "core_only", False):
+            # Slow or rank-based models score only the graded rows; the rest are NaN.
+            scores = np.full(len(part), np.nan)
+            core = (part["segment"] == "core").to_numpy()
+            scores[core] = model.score(part[core].reset_index(drop=True))
+        else:
+            scores = model.score(part)
         metrics[split] = evaluate(part, scores, probabilistic=model.probabilistic)
         preds[split] = (part["cve_id"].tolist(), scores)
     if hasattr(model, "top_features"):
@@ -72,6 +81,39 @@ def run_models(names: list[str], final: bool = False) -> list[dict]:
     return [fit_and_register(BASELINES[name](), df, info, final) for name in names]
 
 
+def graded_frame(conn: sqlite3.Connection, split: str) -> pd.DataFrame:
+    """Core edge CVEs in a split whose primary label window has closed (what metrics grade)."""
+    w = settings.primary_window
+    g = pd.read_sql_query(
+        f"SELECT cve_id, published, label_{w} AS label FROM labels "
+        f"WHERE split = ? AND segment = 'core' AND label_{w} IS NOT NULL ORDER BY cve_id",
+        conn, params=(split,))
+    pub = pd.to_datetime(g["published"]).dt.date
+    g["week"] = [d - timedelta(days=d.weekday()) for d in pub]
+    return g
+
+
+def _run_scores(conn, run_id: int, split: str, ids: pd.Series) -> np.ndarray:
+    got = dict(conn.execute("SELECT cve_id, score FROM predictions WHERE run_id = ? AND split = ?",
+                            (run_id, split)).fetchall())
+    s = np.array([np.nan if got.get(c) is None else got[c] for c in ids], float)
+    return np.where(np.isnan(s), -np.inf, s)
+
+
+_paired_cache: dict = {}
+
+
+def vs_reference(conn, run_id: int, ref_run_id: int, split: str) -> dict | None:
+    key = (run_id, ref_run_id, split)
+    if key not in _paired_cache:
+        g = graded_frame(conn, split)
+        if g.empty or g["label"].sum() == 0:
+            return None
+        a, b = _run_scores(conn, run_id, split, g.cve_id), _run_scores(conn, ref_run_id, split, g.cve_id)
+        _paired_cache[key] = paired_bootstrap(g, a, b, reps=500)
+    return _paired_cache[key]
+
+
 def leaderboard(conn: sqlite3.Connection, split: str = "val") -> list[dict]:
     """Latest run of each model, ranked by the main metric."""
     rows = conn.execute(
@@ -79,12 +121,20 @@ def leaderboard(conn: sqlite3.Connection, split: str = "val") -> list[dict]:
            JOIN (SELECT model, MAX(run_id) AS run_id FROM model_runs
                  WHERE label_days = ? GROUP BY model) latest ON latest.run_id = r.run_id""",
         (settings.primary_window,)).fetchall()
+    epss = next((r["run_id"] for r in rows if r["model"] == "epss"), None)
     out = []
     for r in rows:
         m = json.loads(r["metrics"] or "{}")
+        vs = None
+        if epss and r["model"] != "epss" and m.get(split):
+            try:
+                vs = vs_reference(conn, r["run_id"], epss, split)
+            except Exception:   # never let the comparison break the leaderboard
+                log.exception("paired comparison failed for run %s", r["run_id"])
         out.append({"run_id": r["run_id"], "model": r["model"], "family": r["family"],
                     "created_at": r["created_at"], "final": bool(r["final"]),
                     "params": json.loads(r["params"] or "{}"), "data": json.loads(r["data"] or "{}"),
-                    "metrics": m.get(split), "top_features": m.get("top_features")})
+                    "metrics": m.get(split), "top_features": m.get("top_features"),
+                    "vs_epss": vs})
     key = lambda x: -((x["metrics"] or {}).get("recall_at_10pct") or -1)  # noqa: E731
     return sorted(out, key=key)

@@ -8,13 +8,21 @@
   const set = (id, h) => { document.getElementById(id).innerHTML = h; };
 
   // Fixed color per model, so a model keeps its color whatever else is shown.
-  const COLORS = { tabular: "#3987e5", epss: "#d95926", cvss: "#199e70", encoder: "#9085e9", llm: "#c98500" };
+  const COLORS = { tabular: "#3987e5", epss: "#d95926", cvss: "#199e70", encoder: "#9085e9", llm: "#c98500",
+                   ensemble: "#d55181" };
   const LABEL = { tabular: "Tabular (gradient boosting)", epss: "EPSS at publication", cvss: "CVSS severity",
-                  encoder: "Encoder + head", llm: "LLM + LoRA" };
+                  encoder: "Encoder + head", llm: "LLM + LoRA", ensemble: "Ensemble" };
+  // Family by registry family first (ensembles can have any name), then by name prefix.
+  const familyOf = {};
   // Variants such as "encoder-lr2e5" share their family's color and label.
-  const fam = (m) => (COLORS[m] ? m : String(m).split("-")[0]);
+  const fam = (m) => (COLORS[m] ? m : familyOf[m] && COLORS[familyOf[m]] ? familyOf[m] : String(m).split("-")[0]);
   const color = (m) => COLORS[fam(m)] || "#8f8e86";
-  const label = (m) => LABEL[m] || (LABEL[fam(m)] ? `${LABEL[fam(m)]} · ${String(m).slice(fam(m).length + 1)}` : m);
+  const label = (m) => {
+    if (LABEL[m]) return LABEL[m];
+    const f = fam(m), base = LABEL[f];
+    if (!base) return m;
+    return String(m).startsWith(f + "-") ? `${base} · ${String(m).slice(f.length + 1)}` : base;
+  };
 
   Chart.defaults.font.family = css("--font");
   Chart.defaults.font.size = 11;
@@ -44,6 +52,7 @@
 
   async function load() {
     const rows = (await fetch(`/api/models/leaderboard?split=${state.split}`).then((r) => r.json())).filter((r) => r.metrics);
+    rows.forEach((r) => { if (r.family !== "baseline") familyOf[r.model] = r.family; });
     if (!rows.length) {
       set("banner", `<div class="notice ${state.split === "test" ? "" : "warn"}" style="margin-bottom:10px;border:1px solid var(--line);border-radius:3px">${
         state.split === "test"
@@ -78,8 +87,16 @@
     set("k-set-note", `<b>${m0.positives}</b> exploited · base rate ${pct(m0.base_rate)}`);
 
     // leaderboard
-    const head = ["#", "Model", "Family", "Recall @10%", "90% range", "Recall @20%", "Precision @10%", "Avg precision", "Warned / caught", "Median warning", "Brier"];
-    const numCols = new Set([0, 3, 5, 6, 7, 8, 9, 10]);
+    const head = ["#", "Model", "Family", "Recall @10%", "90% range", "vs EPSS (paired)", "Recall @20%", "Avg precision", "Warned / caught", "Median warning", "Brier"];
+    const numCols = new Set([0, 3, 6, 7, 8, 9, 10]);
+    const vsCell = (r) => {
+      const v = r.vs_epss;
+      if (r.model === "epss") return '<span style="color:var(--text-3)">reference</span>';
+      if (!v) return '<span style="color:var(--text-3)">–</span>';
+      const sure = v.range[0] > 0 ? "ok" : v.range[1] < 0 ? "no" : "";
+      return `<span class="vs ${sure}" title="Difference in recall @10% vs EPSS on the same resampled weeks; better in ${Math.round(v.p_better * 100)}% of resamples">` +
+             `${v.diff >= 0 ? "+" : ""}${Math.round(v.diff * 100)} pts</span> <span style="color:var(--text-3)">(${Math.round(v.range[0] * 100)} to ${Math.round(v.range[1] * 100)})</span>`;
+    };
     const body = rows.map((r, i) => {
       const m = r.metrics, l = m.lead || {};
       return [
@@ -88,7 +105,8 @@
         `<span class="tag">${esc(r.family)}</span>`,
         `<span class="strong">${pct(m.recall_at_10pct)}</span>`,
         ciBar(m),
-        pct(m.recall_at_20pct), pct(m.precision_at_10pct), pct(m.avg_precision),
+        vsCell(r),
+        pct(m.recall_at_20pct), pct(m.avg_precision),
         `${l.with_warning ?? 0} / ${l.caught ?? 0}`,
         l.median_days_warning == null ? "–" : `${Math.round(l.median_days_warning)}d`,
         m.calibration ? m.calibration.brier.toFixed(3) : "–",
@@ -97,13 +115,18 @@
     set("t-board", `<table><thead><tr>${head.map((h, i) => `<th class="${numCols.has(i) ? "num" : ""}">${h}</th>`).join("")}</tr></thead><tbody>` +
       body.map((r) => "<tr>" + r.map((v, i) => `<td class="${numCols.has(i) ? "num" : ""}">${v}</td>`).join("") + "</tr>").join("") + "</tbody></table>");
 
+    // Charts: the top 4 candidates plus the EPSS and CVSS references (the table lists everything).
+    const refs = rows.filter((r) => r.model === "epss" || r.model === "cvss");
+    const charted = [...rows.filter((r) => !refs.includes(r) && !/smoke/.test(r.model)).slice(0, 4), ...refs];
+    const allRows = rows;
+
     // catch curve
-    const models = rows.map((r) => r.model);
+    const models = charted.map((r) => r.model);
     key("curve-key", models);
     draw("c-curve", {
       type: "line",
       data: { datasets: [
-        ...rows.map((r) => ({ label: r.model, data: r.metrics.pr_curve.map((p) => ({ x: p.budget, y: p.recall })),
+        ...charted.map((r) => ({ label: r.model, data: r.metrics.pr_curve.map((p) => ({ x: p.budget, y: p.recall })),
           borderColor: color(r.model), backgroundColor: color(r.model), borderWidth: 2, pointRadius: 0, tension: 0 })),
         { label: "random", data: [{ x: 0, y: 0 }, { x: 1, y: 1 }], borderColor: css("--line-strong"), borderDash: [4, 4], borderWidth: 1, pointRadius: 0 },
       ] },
@@ -120,20 +143,20 @@
     draw("c-lead", {
       type: "bar",
       data: { labels: models, datasets: [
-        { label: "Warned", data: rows.map((r) => r.metrics.lead.with_warning), backgroundColor: css("--edge"), maxBarThickness: 18, borderSkipped: "start" },
-        { label: "Zero-day", data: rows.map((r) => r.metrics.lead.zero_day), backgroundColor: css("--other"), maxBarThickness: 18,
+        { label: "Warned", data: charted.map((r) => r.metrics.lead.with_warning), backgroundColor: css("--edge"), maxBarThickness: 18, borderSkipped: "start" },
+        { label: "Zero-day", data: charted.map((r) => r.metrics.lead.zero_day), backgroundColor: css("--other"), maxBarThickness: 18,
           borderColor: css("--panel"), borderWidth: { left: 2 }, borderSkipped: false, borderRadius: { topRight: 2, bottomRight: 2 } },
       ] },
       options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, animation: { duration: 250 },
         plugins: { legend: { display: false }, tooltip: { ...tooltip(), callbacks: {
-          afterBody: (it) => { const l = rows[it[0].dataIndex].metrics.lead;
+          afterBody: (it) => { const l = charted[it[0].dataIndex].metrics.lead;
             return l.median_days_warning == null ? "" : `median warning: ${Math.round(l.median_days_warning)} days`; } } } },
         scales: { x: { stacked: true, beginAtZero: true, ...axis(false), ticks: { ...axis(false).ticks, precision: 0 } },
                   y: { stacked: true, grid: { display: false }, border: { color: css("--line-strong") }, ticks: { color: css("--text-2") } } } },
     });
 
     // calibration
-    const prob = rows.filter((r) => r.metrics.calibration);
+    const prob = charted.filter((r) => r.metrics.calibration);
     key("cal-key", prob.map((r) => r.model));
     // Exploitation is rare, so zoom both axes to the range the bins actually use.
     const calMax = Math.min(1, Math.max(0.05, ...prob.flatMap((r) => r.metrics.calibration.bins.flatMap((b) => [b.predicted, b.observed]))) * 1.15);
@@ -164,14 +187,15 @@
     });
 
     // selection rule
-    const contenders = rows.filter((r) => r.family !== "baseline");
+    const contenders = rows.filter((r) => r.family !== "baseline" && !/smoke/.test(r.model));
     const best = contenders[0];
     const epssR = epss && epss.metrics ? epss.metrics.recall_at_10pct : null;
     const check = (ok, text) => `<div class="rule-row"><span class="rule-mark ${ok === null ? "" : ok ? "ok" : "no"}">${ok === null ? "○" : ok ? "✓" : "✕"}</span>${text}</div>`;
     set("rule", [
       check(null, "Primary: recall when reviewing the top 10% of core edge CVEs, on validation. Tie-break within 2 points: median warning days, then average precision."),
-      check(best ? best.metrics.recall_at_10pct > (epssR ?? 1) : null,
-        best ? `Best text model <b>${esc(best.model)}</b> ${pct(best.metrics.recall_at_10pct)} vs EPSS ${pct(epssR)}.`
+      check(best ? (best.vs_epss ? best.vs_epss.range[0] > 0 : best.metrics.recall_at_10pct > (epssR ?? 1)) : null,
+        best ? `Best candidate <b>${esc(best.model)}</b> ${pct(best.metrics.recall_at_10pct)} vs EPSS ${pct(epssR)}` +
+               (best.vs_epss ? `; paired difference ${Math.round(best.vs_epss.diff * 100)} pts, 90% range ${Math.round(best.vs_epss.range[0] * 100)} to ${Math.round(best.vs_epss.range[1] * 100)}. Passes only if the whole range is above zero.` : ".")
              : "No text models yet: the encoder and LLM arrive in Week 3. Until one beats EPSS, production uses the best baseline."),
       check(null, "Test split is scored once, after the winner is frozen, for the final report."),
       check(null, `Practical gate: score one day's new CVEs in under 10 minutes on this Mac.`),

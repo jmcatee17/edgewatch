@@ -20,7 +20,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27"]
-encoder = ["torch>=2.3", "transformers>=4.48,<5"]
+encoder = ["torch>=2.6", "transformers>=5"]
+llm = ["mlx-lm>=0.31"]
 
 [project.scripts]
 edgewatch = "edgewatch.cli:main"

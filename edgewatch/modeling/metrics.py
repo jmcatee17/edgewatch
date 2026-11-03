@@ -145,6 +145,28 @@ def bootstrap(df: pd.DataFrame, scores: np.ndarray, reps: int = 500, seed: int =
     return {"recall_at_10pct": q(rec), "avg_precision": q(ap)}
 
 
+def paired_bootstrap(g: pd.DataFrame, a: np.ndarray, b: np.ndarray, reps: int = 1000,
+                     seed: int = 7, budget: float = MAIN_BUDGET) -> dict:
+    """Model A vs model B on the SAME resampled weeks: the range of their
+    difference in recall at `budget`. Models graded on the same CVEs make
+    correlated errors, so this is more sensitive than comparing two ranges.
+    `g` is the graded frame (label, week); a, b are aligned score arrays."""
+    rng = np.random.default_rng(seed)
+    y, weeks = g["label"].to_numpy(float), g["week"].to_numpy()
+    uniq = np.unique(weeks)
+    idx_by_week = {w: np.flatnonzero(weeks == w) for w in uniq}
+    point = recall_at_budget(a, y, budget)[0] - recall_at_budget(b, y, budget)[0]
+    diffs = []
+    for _ in range(reps):
+        idx = np.concatenate([idx_by_week[w] for w in rng.choice(uniq, size=len(uniq), replace=True)])
+        if y[idx].sum() == 0:
+            continue
+        diffs.append(recall_at_budget(a[idx], y[idx], budget)[0] - recall_at_budget(b[idx], y[idx], budget)[0])
+    diffs = np.asarray(diffs)
+    return {"diff": float(point), "range": [float(np.quantile(diffs, 0.05)), float(np.quantile(diffs, 0.95))],
+            "p_better": float((diffs > 0).mean()), "p_worse": float((diffs < 0).mean()), "reps": int(len(diffs))}
+
+
 def evaluate(df: pd.DataFrame, scores, probabilistic: bool = False, with_ci: bool = True) -> dict | None:
     """Grade one model on one split. `df` must be that split; core edge is selected here."""
     mask = (df["segment"] == "core") & df["label"].notna()

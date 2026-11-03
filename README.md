@@ -8,7 +8,7 @@ For how everything fits together (data flow, schema, leakage controls, training,
 backend and frontend), see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 Built so far: data pipeline and labels (Week 1); scoring code, baselines and the
-Model performance page (Week 2); ModernBERT encoder track (Week 3, Track A).
+Model performance page (Week 2); ModernBERT encoder (Week 3, Track A); LLM + LoRA and ensembles (Week 3, Track B).
 
 ## Launch the dashboard
 
@@ -78,7 +78,7 @@ text, and a one-output classification head turns it into an exploitation
 probability. All weights are fine-tuned on the Mac's GPU (MPS).
 
 ```bash
-pip install -e ".[dev,encoder]"          # PyTorch + Hugging Face transformers (once)
+pip install -e ".[dev,encoder]"          # PyTorch + Hugging Face transformers 5 (once)
 edgewatch show-text                      # the exact text the model reads, for 3 exploited CVEs
 edgewatch train-encoder --name encoder-smoke --limit 2000 --epochs 1   # ~3 min: checks the GPU path
 edgewatch train-encoder                  # full run, about 15-25 min on an M4 Pro
@@ -97,6 +97,48 @@ How it is trained (all fixed before looking at validation):
 - **Epoch choice:** made on a dev slice, the last 3 months of training data, never on validation.
 - **Probabilities:** shifted back to the real base rate after oversampling, so the
   calibration chart is honest. Ranking is unaffected.
+
+## Week 3, Track B: LLM + LoRA (Apple MLX)
+
+A generative LLM (default **Llama 3.2 3B Instruct**, 4-bit, from Meta) reads the same
+day-one text as a chat question and is fine-tuned with LoRA to answer "Yes" or "No".
+The score is how strongly it prefers "Yes" over "No".
+
+```bash
+pip install -e ".[dev,encoder,llm]"     # adds mlx-lm (and moves the encoder to transformers 5)
+edgewatch train-llm --name llm-smoke --limit 1500 --iters 60      # ~5-10 min: checks the MLX path
+edgewatch train-llm --name llm-llama3b                             # full run, roughly 45-75 min
+```
+
+- The first run downloads the model (~2 GB). If Hugging Face asks you to log in or accept
+  Meta's license: create a free account, accept the Llama 3.2 license on the model page,
+  and run `huggingface-cli login`.
+- Alternative US models: `--base mlx-community/Phi-4-mini-instruct-4bit` (Microsoft, MIT
+  license). Any MLX chat model works.
+- Training runs `mlx_lm lora` in its own process; 3 checkpoints are compared on the dev
+  slice and the best is kept in `models/<name>-run<id>/` (adapter only, ~20 MB).
+- Main knobs: `--iters` (default 600 steps of batch 4), `--lr` (1e-4), `--rank` (8),
+  `--num-layers` (16 top layers get adapters). Out of memory: add `--grad-checkpoint`
+  or `--batch-size 2`.
+- Only core edge CVEs are scored (that's what is graded), which keeps inference fast.
+
+## Ensembles and combinations (no training)
+
+Combine models that are already trained, from their stored scores:
+
+```bash
+edgewatch ensemble --name encoder-ens --members encoder-lr1e5,encoder-lr1e5-s1,encoder-lr1e5-s2,encoder-lr1e5-e5
+edgewatch ensemble --name encoder-ens+epss --members encoder-ens,epss
+edgewatch ensemble --name text+epss --members encoder-ens,llm-llama3b,epss --weights 1,1,1
+```
+
+- Members are model names (latest run) or run numbers; ensembles can include ensembles.
+- Default method averages **percentile ranks**, so differently scaled scores (CVSS 0-10,
+  probabilities) combine fairly. `--method mean` averages probabilities instead.
+- Takes seconds; results appear on the leaderboard like any model.
+
+The leaderboard's **vs EPSS (paired)** column compares each model with EPSS on the
+*same* resampled weeks. It's green only when the whole 90% range is above zero.
 
 ## Schedule the daily job
 

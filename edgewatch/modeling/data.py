@@ -13,6 +13,7 @@ import json
 import sqlite3
 from datetime import date, timedelta
 
+import numpy as np
 import pandas as pd
 
 from ..config import settings
@@ -92,6 +93,40 @@ def _add_vendor_history(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
         prior_365.append(n_365)
     df["vendor_prior_kev"] = prior
     df["vendor_prior_kev_365d"] = prior_365
+
+
+def sampling_probs(labels: np.ndarray, weights: np.ndarray, pos_share: float) -> np.ndarray:
+    """Draw probabilities for class-balanced training: exploited CVEs make up
+    `pos_share` of draws; within each class, rows are drawn by sample weight."""
+    y, w = np.asarray(labels, float), np.asarray(weights, float)
+    p = np.where(y == 1, pos_share * w / w[y == 1].sum(), (1 - pos_share) * w / w[y == 0].sum())
+    return p / p.sum()
+
+
+def prior_shift(labels: np.ndarray, weights: np.ndarray, pos_share: float) -> float:
+    """Log-odds correction that undoes oversampling to `pos_share` (see ARCHITECTURE.md 11.5)."""
+    y, w = np.asarray(labels, float), np.asarray(weights, float)
+    true_rate = w[y == 1].sum() / w.sum()
+    logit = lambda p: np.log(p / (1 - p))  # noqa: E731
+    return float(logit(true_rate) - logit(pos_share))
+
+
+def fit_dev_split(train: pd.DataFrame, dev_months: int = 3, train_from: str | None = None,
+                  limit: int | None = None, seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Shared by the text models: labeled train rows, optionally from a date and/or
+    a smoke-test subset, split into a fit part and a dev slice (the last `dev_months`).
+    Model choices (epoch, checkpoint) are made on dev, never on validation."""
+    train = train[train["label"].notna()].copy()
+    if train_from:
+        train = train[train["published"] >= pd.Timestamp(train_from).date()]
+    if limit:   # quick smoke runs: keep every positive, sample negatives
+        pos, neg = train[train.label == 1], train[train.label == 0]
+        train = pd.concat([pos, neg.sample(min(len(neg), max(limit - len(pos), 0)), random_state=seed)])
+    cutoff = max(train["published"]) - timedelta(days=int(dev_months * 30.44))
+    fit_df, dev_df = train[train["published"] <= cutoff], train[train["published"] > cutoff]
+    if fit_df["label"].sum() == 0 or dev_df["label"].sum() == 0:
+        raise RuntimeError("need positives in both the fit and dev slices; widen dev_months or train_from")
+    return fit_df, dev_df
 
 
 def coverage(df: pd.DataFrame) -> dict:
