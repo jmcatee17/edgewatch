@@ -12,6 +12,9 @@
 #   names     tokens that identify the vendor inside free text (descriptions)
 #   patterns  regexes anchored at a token start; add "(_|$)" for a token end
 #   exclude   product regexes that veto a match (cameras, NAS boxes, clients)
+#   segment   "core" (default): enterprise/SMB perimeter gear, the model's scope
+#             "soho": consumer routers. Thousands of bulk-reported CVEs, almost none
+#             exploited quickly; tracked separately so they don't swamp training.
 #
 # Categories: firewall_vpn, remote_access, router, adc_gateway,
 #             email_gateway, edge_mgmt (internet-exposed management planes)
@@ -61,7 +64,7 @@ exclude = ["anyconnect", "secure_client", "webex", "jabber"]
   patterns = ["catalyst_sd_wan", "sd_wan(_|$)", "sd_wan_manager", "sd_wan_vmanage", "vmanage"]
   [[vendor.product]]
   category = "email_gateway"
-  patterns = ["email_security_appliance", "secure_email_gateway", "asyncos_software_for_cisco_secure_email"]
+  patterns = ["email_security_appliance", "secure_email_gateway", "asyncos"]
 
 [[vendor]]
 name = "Ivanti"
@@ -126,13 +129,14 @@ names = ["zyxel"]
 exclude = ["nas\\d+", "nas(_|$)"]
   [[vendor.product]]
   category = "firewall_vpn"
-  patterns = ["usg", "atp\\d*(_|$)", "zywall", "vpn\\d+", "firewall"]
+  patterns = ["usg", "atp\\d*(_|$)", "zywall", "zld", "vpn\\d+", "firewall"]
   [[vendor.product]]
   category = "router"
   patterns = ["nbg\\d+", "vmg\\d+", "emg\\d+", "p_?660", "dsl_router", "dsl_cpe", "router"]
 
 [[vendor]]
 name = "NETGEAR"
+segment = "soho"
 aliases = ["netgear", "netgearinc"]
 names = ["netgear"]
 exclude = ["readynas", "rn\\d+", "arlo", "prosafe", "switch"]
@@ -142,6 +146,7 @@ exclude = ["readynas", "rn\\d+", "arlo", "prosafe", "switch"]
 
 [[vendor]]
 name = "D-Link"
+segment = "soho"
 aliases = ["dlink", "dlinkcorporation"]
 names = ["d_link", "dlink"]
 exclude = ["dcs", "dns_?\\d+", "camera", "nas"]
@@ -151,6 +156,7 @@ exclude = ["dcs", "dns_?\\d+", "camera", "nas"]
 
 [[vendor]]
 name = "TP-Link"
+segment = "soho"
 aliases = ["tplink"]
 names = ["tp_link"]
 exclude = ["tapo", "camera", "kasa"]
@@ -235,6 +241,7 @@ names = ["versa"]
 
 [[vendor]]
 name = "Linksys"
+segment = "soho"
 aliases = ["linksys"]
 names = ["linksys"]
   [[vendor.product]]
@@ -243,6 +250,7 @@ names = ["linksys"]
 
 [[vendor]]
 name = "Tenda"
+segment = "soho"
 aliases = ["tenda", "tendacn"]
 names = ["tenda"]
 exclude = ["camera"]
@@ -252,6 +260,7 @@ exclude = ["camera"]
 
 [[vendor]]
 name = "TOTOLINK"
+segment = "soho"
 aliases = ["totolink"]
 names = ["totolink"]
   [[vendor.product]]
@@ -260,6 +269,7 @@ names = ["totolink"]
 
 [[vendor]]
 name = "Four-Faith"
+segment = "soho"
 aliases = ["fourfaith"]
 names = ["four_faith"]
   [[vendor.product]]

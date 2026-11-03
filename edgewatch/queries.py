@@ -121,7 +121,8 @@ def recent_kev(conn: sqlite3.Connection, edge_only: bool = True, limit: int = 15
 def dataset_summary(conn: sqlite3.Connection) -> dict:
     q = lambda sql, *a: conn.execute(sql, a).fetchone()[0]  # noqa: E731
     launch = settings.kev_launch.isoformat()
-    in_scope = q("SELECT COUNT(*) FROM cves WHERE is_edge=1 AND source='nvd' AND date(published)>=?", launch)
+    in_scope = q("""SELECT COUNT(*) FROM cves WHERE is_edge=1 AND COALESCE(edge_segment,'core')='core'
+                    AND source='nvd' AND date(published)>=?""", launch)
     # Tagger recall: of edge KEV entries whose CVE we have from NVD, how many does the
     # publication-time tagger (CPE/CNA/description, no KEV text) also call edge?
     kev_edge_known = q("""SELECT COUNT(*) FROM kev k JOIN cves c ON c.cve_id=k.cve_id
@@ -143,5 +144,8 @@ def dataset_summary(conn: sqlite3.Connection) -> dict:
         "tagger_recall_n": kev_edge_known,
         "snapshots": snaps,
         "epss_scored": q("SELECT COUNT(*) FROM epss_at_publication"),
-        "labels": [r for r in label_summary(conn) if r["is_edge"] == 1],
+        "primary_window": settings.primary_window,
+        "modeling_set": q("SELECT COUNT(*) FROM labels WHERE in_sample=1"),
+        "modeling_snapshots": q("SELECT COUNT(*) FROM labels l JOIN cve_snapshots s ON s.cve_id=l.cve_id WHERE l.in_sample=1"),
+        "labels": [r for r in label_summary(conn) if r["window_days"] == settings.primary_window],
     }

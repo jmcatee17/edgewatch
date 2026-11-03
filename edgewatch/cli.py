@@ -20,17 +20,96 @@ def _status() -> None:
         print(f"snapshots     {q('SELECT COUNT(*) FROM cve_snapshots'):>8,}")
         print(f"EPSS scores   {q('SELECT COUNT(*) FROM epss_at_publication'):>8,}")
         print(f"labels        {q('SELECT COUNT(*) FROM labels'):>8,}")
-        print("\nWeek 1 checkpoint: edge positives per split (need a couple hundred in train)")
-        rows = [r for r in label_summary(conn) if r["is_edge"] == 1]
+        w = settings.primary_window
+        in_sample = q("SELECT COUNT(*) FROM labels WHERE in_sample=1")
+        snapped = q("SELECT COUNT(*) FROM labels l JOIN cve_snapshots s USING(cve_id) WHERE l.in_sample=1")
+        print(f"modeling set  {in_sample:>8,}  (snapshots done {snapped:,})")
+        print(f"\nCheckpoint: {w}-day label, positives / negatives per split")
+        rows = [r for r in label_summary(conn) if r["window_days"] == w]
         if not rows:
             print("  no labels yet: run `edgewatch backfill` then `edgewatch labels`")
-        for r in rows:
-            print(f"  {r['window_days']:>3}d  {r['split']:<6} positives {r['positives'] or 0:>5}  "
-                  f"negatives {r['negatives'] or 0:>6}  pending {r['pending'] or 0:>5}")
+        else:
+            groups = {"core": "core edge (graded)", "soho": "consumer routers", "all": "all CVEs (training)"}
+            print(f"  {'':<22}" + "".join(f"{s:>16}" for s in ("train", "val", "test", "live")))
+            for g, label in groups.items():
+                cells = []
+                for split in ("train", "val", "test", "live"):
+                    sel = [r for r in rows if r["split"] == split and (g == "all" or r["segment"] == g)]
+                    p = sum(r["positives"] or 0 for r in sel)
+                    n = sum(r["negatives"] or 0 for r in sel)
+                    cells.append(f"{p:>6,} / {n:<7,}")
+                print(f"  {label:<22}" + "".join(f"{c:>16}" for c in cells))
         print("\nRecent runs")
         for r in conn.execute("SELECT job, started_at, status, records, message FROM pipeline_runs "
                               "ORDER BY run_id DESC LIMIT 8"):
             print(f"  {r['started_at']}  {r['job']:<14} {r['status']:<6} {r['records'] or 0:>7}  {r['message'] or ''}"[:140])
+
+
+def _evaluate(names: list[str], final: bool) -> None:
+    from .modeling.runner import run_models
+    if final:
+        print("FINAL run: the test split will be scored. Model choices should already be frozen.\n")
+    results = run_models([n.strip() for n in names if n.strip()], final)
+    cov = results[0]["coverage"] if results else {}
+    low = {k: 1 - v.get("current_share", 1 - v["snapshot_share"]) for k, v in cov.items()
+           if k != "live" and v.get("current_share", 1 - v["snapshot_share"]) > 0.1}
+    if low:
+        print("WARNING: day-one snapshots missing for part of the data "
+              + ", ".join(f"{k} {v * 100:.0f}% day-one" for k, v in low.items())
+              + ".\n         Those rows use today's record, which can leak later information (extra"
+              "\n         references, edited text). Treat these numbers as provisional; re-run after"
+              "\n         `edgewatch snapshots` and `edgewatch cna-fallback` finish.\n")
+    pct = lambda x: "   -  " if x is None else f"{x * 100:5.1f}%"  # noqa: E731
+    for split in ("val", "test") if final else ("val",):
+        first = next((r[split] for r in results if r[split]), None)
+        if not first:
+            print(f"no graded {split} rows"); continue
+        print(f"\n{split.upper()}: core edge, {first['n']:,} CVEs, {first['positives']} exploited "
+              f"within {settings.primary_window} days ({first['base_rate'] * 100:.1f}%)")
+        print(f"  {'model':<10} {'recall@10%':>11} {'90% range':>15} {'recall@20%':>11} {'avg prec':>9} {'warned':>7} {'median warn':>12}")
+        for r in sorted(results, key=lambda r: -((r[split] or {}).get('recall_at_10pct') or 0)):
+            m = r[split]
+            if not m:
+                continue
+            ci = (m.get("ci") or {}).get("recall_at_10pct")
+            rng = f"{ci[0] * 100:4.0f}-{ci[1] * 100:3.0f}%" if ci else "-"
+            lead = m["lead"]
+            med = "-" if lead["median_days_warning"] is None else f"{lead['median_days_warning']:.0f} days"
+            print(f"  {r['model']:<10} {pct(m['recall_at_10pct']):>11} {rng:>15} {pct(m['recall_at_20pct']):>11} "
+                  f"{pct(m['avg_precision']):>9} {lead['with_warning']:>3}/{lead['caught']:<3} {med:>12}")
+    print("\nrecall@10%: share of exploited CVEs caught by reviewing the top-scored 10%.")
+    print("warned: caught CVEs flagged before CISA listed them (rest were zero-days).")
+
+
+def _train_encoder(args) -> None:
+    try:
+        from .modeling.encoder import EncoderModel
+        import torch, transformers  # noqa: F401
+    except ImportError:
+        raise SystemExit('missing libraries: run  pip install -e ".[encoder]"')
+    from .modeling.runner import fit_and_register, load_dataset
+    df, info = load_dataset()
+    model = EncoderModel(name=args.name, base=args.base, epochs=args.epochs, lr=args.lr,
+                         batch_size=args.batch_size, max_len=args.max_len, pos_share=args.pos_share,
+                         train_from=args.train_from, seed=args.seed, device=args.device, limit=args.limit)
+    r = fit_and_register(model, df, info, final=args.final)
+    m = r["val"]
+    ci = (m.get("ci") or {}).get("recall_at_10pct")
+    print(f"\n{args.name} (run #{r['run_id']}), validation core edge, {m['positives']} exploited of {m['n']:,}:")
+    print(f"  recall@10%   {m['recall_at_10pct'] * 100:5.1f}%" + (f"   90% range {ci[0] * 100:.0f}-{ci[1] * 100:.0f}%" if ci else ""))
+    print(f"  recall@20%   {m['recall_at_20pct'] * 100:5.1f}%")
+    print(f"  avg precision {m['avg_precision'] * 100:4.1f}%")
+    print(f"  best epoch {model.params['best_epoch']} of {args.epochs} (chosen on the dev slice), {model.params['minutes']} min")
+    print("\nCompare on the dashboard's Model performance page, or with `edgewatch evaluate`.")
+
+
+def _show_text(cve_ids: list[str]) -> None:
+    from .modeling.runner import load_dataset
+    from .modeling.text import build_text
+    df, _ = load_dataset()
+    rows = df[df.cve_id.isin(cve_ids)] if cve_ids else df[(df.segment == "core") & (df.label == 1)].tail(3)
+    for r in rows.to_dict("records"):
+        print(f"=== {r['cve_id']}  (label: {r['label']})\n{build_text(r)}\n")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -48,8 +127,30 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("snapshots", help="rebuild in-scope CVEs as of publication (NVD history)")
     s.add_argument("--limit", type=int)
     s.add_argument("--all", action="store_true", help="all CVEs, not just edge")
+    cf = sub.add_parser("cna-fallback", help="replace today's-record fallback snapshots with the vendor's (CNA) CVE List record")
+    cf.add_argument("--limit", type=int)
+    cf.add_argument("--all", action="store_true", help="also rows outside the modeling sample")
     sub.add_parser("epss", help="EPSS scores at publication for edge CVEs")
     sub.add_parser("labels", help="build 30/60/90-day KEV labels and splits")
+    ev = sub.add_parser("evaluate", help="train/score baselines and grade them on validation")
+    ev.add_argument("--models", default="cvss,epss,tabular", help="comma-separated: cvss,epss,tabular")
+    ev.add_argument("--final", action="store_true",
+                    help="ALSO score the test split. Do this once, at the end, for the final report")
+    te = sub.add_parser("train-encoder", help="Week 3 Track A: fine-tune ModernBERT + classification head, grade on validation")
+    te.add_argument("--name", default="encoder", help="leaderboard name, e.g. encoder-lr2e5")
+    te.add_argument("--base", default="answerdotai/ModernBERT-base", help="Hugging Face model id")
+    te.add_argument("--epochs", type=int, default=3)
+    te.add_argument("--lr", type=float, default=3e-5)
+    te.add_argument("--batch-size", type=int, default=16)
+    te.add_argument("--max-len", type=int, default=256, help="max tokens per CVE")
+    te.add_argument("--pos-share", type=float, default=0.2, help="share of each batch that is exploited CVEs")
+    te.add_argument("--train-from", help="only train on CVEs published on/after this date, YYYY-MM-DD")
+    te.add_argument("--seed", type=int, default=0)
+    te.add_argument("--device", help="mps | cpu | cuda (default: best available)")
+    te.add_argument("--limit", type=int, help="smoke test: all positives + this many rows in total")
+    te.add_argument("--final", action="store_true", help="ALSO score the test split (once, at the end)")
+    tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
+    tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
     sub.add_parser("status", help="counts, the Week 1 label checkpoint, recent runs")
     sv = sub.add_parser("serve", help="run the dashboard")
@@ -80,10 +181,18 @@ def main(argv: list[str] | None = None) -> None:
             print(pipeline.step_tag())
         case "snapshots":
             print(f"{pipeline.step_snapshots(args.limit, args.all):,} snapshots built")
+        case "cna-fallback":
+            print(f"{pipeline.step_cna_fallback(args.limit, all_rows=args.all):,} snapshots upgraded to CNA records")
         case "epss":
             print(f"{pipeline.step_epss():,} EPSS scores stored")
         case "labels":
             print(f"{pipeline.step_labels():,} labeled CVEs")
+        case "evaluate":
+            _evaluate(args.models.split(","), args.final)
+        case "train-encoder":
+            _train_encoder(args)
+        case "show-text":
+            _show_text(args.cve_ids)
         case "daily":
             pipeline.daily()
             _status()

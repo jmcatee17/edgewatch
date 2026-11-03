@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS cves (
     edge_vendor         TEXT,
     edge_category       TEXT,
     edge_rule           TEXT,                   -- cpe | cna_affected | kev | description
+    edge_segment        TEXT,                   -- core | soho (NULL when not edge)
     ingested_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_cves_published ON cves(published);
@@ -74,6 +75,7 @@ CREATE TABLE IF NOT EXISTS kev (
     edge_vendor        TEXT,
     edge_category      TEXT,
     edge_rule          TEXT,
+    edge_segment       TEXT,
     ingested_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_kev_added ON kev(date_added);
@@ -98,9 +100,37 @@ CREATE TABLE IF NOT EXISTS labels (
     label_60       INTEGER,
     label_90       INTEGER,
     split          TEXT NOT NULL,               -- train | val | test | live
+    segment        TEXT NOT NULL DEFAULT 'non_edge',  -- core | soho | non_edge
+    in_sample      INTEGER NOT NULL DEFAULT 0,  -- 1 = in the modeling sample (gets a snapshot)
+    sample_weight  REAL NOT NULL DEFAULT 1,     -- 1 / sampling rate, to undo negative sampling
     built_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_labels_split ON labels(split, is_edge);
+
+-- Model registry: every training/evaluation run and its metrics (JSON).
+CREATE TABLE IF NOT EXISTS model_runs (
+    run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    model       TEXT NOT NULL,                  -- e.g. cvss, epss, tabular, encoder, llm
+    family      TEXT NOT NULL,                  -- baseline | encoder | llm | stack
+    label_days  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    params      TEXT,                           -- JSON
+    data        TEXT,                           -- JSON: row counts, snapshot coverage
+    metrics     TEXT,                           -- JSON: {"val": {...}, "test": {...} | null}
+    final       INTEGER NOT NULL DEFAULT 0,     -- 1 = test split was scored (the one-time final run)
+    notes       TEXT
+);
+
+-- Scores each run gave (offline val/test now; live daily scores in Week 5).
+CREATE TABLE IF NOT EXISTS predictions (
+    run_id     INTEGER NOT NULL REFERENCES model_runs(run_id),
+    cve_id     TEXT NOT NULL,
+    split      TEXT NOT NULL,
+    score      REAL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, cve_id)
+);
+CREATE INDEX IF NOT EXISTS ix_predictions_cve ON predictions(cve_id);
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,9 +189,23 @@ def connect(path: Path | None = None, readonly: bool = False) -> Iterator[sqlite
         conn.close()
 
 
+# Columns added after the first release: (table, column, declaration).
+MIGRATIONS = [
+    ("cves", "edge_segment", "TEXT"),
+    ("kev", "edge_segment", "TEXT"),
+    ("labels", "segment", "TEXT NOT NULL DEFAULT 'non_edge'"),
+    ("labels", "in_sample", "INTEGER NOT NULL DEFAULT 0"),   # 0 until labels are rebuilt
+    ("labels", "sample_weight", "REAL NOT NULL DEFAULT 1"),
+]
+
+
 def init_db(path: Path | None = None) -> None:
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        for table, col, decl in MIGRATIONS:
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def get_state(conn: sqlite3.Connection, key: str) -> str | None:

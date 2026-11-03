@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from . import store
 from .config import settings
 from .db import connect, get_state, init_db, j, set_state, track_run, unj, utcnow
-from .labels import build_labels
+from .labels import LABELS_VERSION, build_labels
 from .sources import cvelist, epss, kev, nvd
 
 log = logging.getLogger(__name__)
@@ -119,22 +119,50 @@ def step_tag() -> dict:
     return out
 
 
+def ensure_current_labels() -> None:
+    """Labels built by an older version lack segments and the modeling sample.
+    Re-tag and rebuild them first, so snapshots cover the right CVEs."""
+    with connect() as conn:
+        version = get_state(conn, "labels_version")
+        has_labels = conn.execute("SELECT 1 FROM labels LIMIT 1").fetchone()
+    if has_labels and version != LABELS_VERSION:
+        log.warning("labels were built by an older version: re-tagging and rebuilding them first")
+        step_tag()
+        step_labels()
+
+
 def step_snapshots(limit: int | None = None, all_cves: bool = False) -> int:
     """Rebuild each in-scope CVE as it looked at publication + grace days."""
+    if not all_cves:
+        ensure_current_labels()
     with track_run("snapshots") as res:
         now = datetime.now(timezone.utc)
         grace = timedelta(days=settings.snapshot_grace_days)
-        edge_clause = "" if all_cves else "AND c.is_edge = 1"
+        cols = """c.cve_id, c.published, c.source, c.description_current, c.references_current,
+                  c.cvss_version, c.cvss_vector, c.cwe_ids"""
         with connect() as conn:
-            todo = conn.execute(
-                f"""SELECT c.cve_id, c.published, c.source, c.description_current, c.references_current,
-                           c.cvss_version, c.cvss_vector, c.cwe_ids
-                    FROM cves c LEFT JOIN cve_snapshots s ON s.cve_id = c.cve_id
-                    WHERE s.cve_id IS NULL AND date(c.published) >= ? {edge_clause}
-                    ORDER BY c.published""",
-                (settings.kev_launch.isoformat(),)).fetchall()
+            if all_cves:
+                todo = conn.execute(
+                    f"""SELECT {cols} FROM cves c LEFT JOIN cve_snapshots s ON s.cve_id = c.cve_id
+                        WHERE s.cve_id IS NULL AND date(c.published) >= ? ORDER BY c.published""",
+                    (settings.kev_launch.isoformat(),)).fetchall()
+            else:
+                # The modeling sample (see labels.py), most valuable first, so a run
+                # stopped part-way still leaves the important rows done:
+                # exploited CVEs, then core edge, then the sampled rest.
+                pos = " OR ".join(f"l.label_{n} = 1" for n in settings.label_windows)
+                todo = conn.execute(
+                    f"""SELECT {cols} FROM labels l JOIN cves c ON c.cve_id = l.cve_id
+                        LEFT JOIN cve_snapshots s ON s.cve_id = c.cve_id
+                        WHERE s.cve_id IS NULL AND l.in_sample = 1
+                        ORDER BY CASE WHEN {pos} THEN 0 WHEN l.segment = 'core' THEN 1 ELSE 2 END,
+                                 c.published""").fetchall()
+                if not todo and not conn.execute("SELECT 1 FROM labels LIMIT 1").fetchone():
+                    log.warning("no labels yet: run `edgewatch labels` first")
         todo = [r for r in todo if datetime.fromisoformat(r["published"]) + grace <= now]
         todo = todo[:limit] if limit else todo
+        per = 0.7 if settings.nvd_api_key else 6.5
+        log.info("%d CVEs to snapshot (about %d min); safe to stop and re-run", len(todo), len(todo) * per / 60)
         built = 0
         for i, r in enumerate(todo, 1):
             as_of = datetime.fromisoformat(r["published"]) + grace
@@ -178,7 +206,88 @@ def step_snapshots(limit: int | None = None, all_cves: bool = False) -> int:
             if i % 100 == 0:
                 log.info("snapshots %d/%d", i, len(todo))
         res["records"] = built
+    if built:
+        step_cna_fallback()   # upgrade any rows that just fell back to today's record
     return built
+
+
+# Rows the NVD history couldn't rebuild (mostly CVEs published before Nov 2023,
+# when NVD's change history starts). For these, the CNA's own record from the
+# CVE List is a much better stand-in than NVD's current record: exploit links,
+# KEV notes and NVD's later reference additions live in NVD/CISA data, not in
+# the vendor's (CNA's) container, and vendors rarely edit a record afterwards.
+CNA_UPGRADES = {"current_fallback": "cna_record", "nvd_history_desc_current": "nvd_history_cna_desc"}
+
+
+def cna_upgrade(snap: dict, cna: dict | None) -> dict | None:
+    """Replace leak-prone fields of a fallback snapshot with the CNA's record.
+    Returns the new snapshot fields, or None when the CNA record can't help."""
+    if not cna or not cna.get("description_current"):
+        return None
+    source = snap["snapshot_source"]
+    new = dict(snap)
+    new["description"] = cna["description_current"]
+    if source == "current_fallback":
+        # Every field came from today's NVD record: take the CNA's versions where it
+        # has them. CWE and CVSS are kept from NVD when the CNA gave none; both are
+        # rarely changed because of exploitation.
+        new["reference_urls"] = cna.get("references_current") or []
+        if cna.get("cvss_vector"):
+            new["cvss_vector"], new["cvss_version"] = cna["cvss_vector"], cna["cvss_version"]
+        if cna.get("cwe_ids"):
+            new["cwe_ids"] = cna["cwe_ids"]
+    # nvd_history_desc_current: references/CVSS/CWE already came from day-one
+    # history; only the description was current, so only it is replaced.
+    new["snapshot_source"] = CNA_UPGRADES[source]
+    return new
+
+
+def step_cna_fallback(limit: int | None = None, workers: int = 8, all_rows: bool = False) -> int:
+    """Swap today's-record fallbacks for the CNA's record from the CVE List (GitHub).
+    Only rows in the modeling sample, unless all_rows (extra snapshots are unused)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with track_run("cna_fallback") as res:
+        scope = "" if all_rows else "AND s.cve_id IN (SELECT cve_id FROM labels WHERE in_sample = 1)"
+        with connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                f"""SELECT s.cve_id, s.description, s.reference_urls, s.cvss_version, s.cvss_vector,
+                           s.cwe_ids, s.snapshot_source FROM cve_snapshots s
+                    WHERE s.snapshot_source IN ({",".join("?" * len(CNA_UPGRADES))}) {scope}
+                    ORDER BY s.cve_id""", tuple(CNA_UPGRADES)).fetchall()]
+        rows = rows[:limit] if limit else rows
+        if rows:
+            log.info("%d fallback snapshots to upgrade from the CVE List (CNA records)", len(rows))
+
+        def fetch(cve_id: str):
+            try:
+                return cvelist.parse_record(cvelist.fetch_record(cve_id) or {})
+            except Exception as exc:  # leave the row as is; the next run retries it
+                log.warning("CVE List %s: %s", cve_id, exc)
+                return None
+
+        upgraded = 0
+        for start in range(0, len(rows), 200):
+            chunk = rows[start:start + 200]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                records = list(pool.map(fetch, [r["cve_id"] for r in chunk]))
+            updates = []
+            for r, rec in zip(chunk, records):
+                snap = {**r, "reference_urls": unj(r["reference_urls"], []), "cwe_ids": unj(r["cwe_ids"], [])}
+                new = cna_upgrade(snap, rec)
+                if new:
+                    updates.append((new["description"], j(new["reference_urls"]), new["cvss_version"],
+                                    new["cvss_vector"], j(new["cwe_ids"]), new["snapshot_source"],
+                                    utcnow(), r["cve_id"]))
+            with connect() as conn:
+                conn.executemany(
+                    """UPDATE cve_snapshots SET description=?, reference_urls=?, cvss_version=?,
+                       cvss_vector=?, cwe_ids=?, snapshot_source=?, built_at=? WHERE cve_id=?""", updates)
+            upgraded += len(updates)
+            log.info("CNA upgrade %d/%d (%d upgraded)", min(start + 200, len(rows)), len(rows), upgraded)
+        res["records"] = upgraded
+        res["message"] = f"{len(rows)} fallback rows, {upgraded} upgraded"
+    return upgraded
 
 
 def step_epss(max_offset_days: int = 7) -> int:
@@ -237,6 +346,6 @@ def daily() -> None:
     else:
         step_nvd_backfill()
     step_fill_kev_gaps()
+    step_labels()      # labels pick the modeling sample that snapshots cover
     step_snapshots()
     step_epss()
-    step_labels()

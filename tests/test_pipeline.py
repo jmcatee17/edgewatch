@@ -191,3 +191,142 @@ def test_nvd_record_not_overwritten_by_cvelist(tmpdb):
         store.upsert_cves(conn, [_cve("CVE-X", "2023-01-02T00:00:00+00:00", source="cvelist", desc="from cvelist")])
         r = conn.execute("SELECT source, description_current FROM cves WHERE cve_id='CVE-X'").fetchone()
     assert tuple(r) == ("nvd", "from nvd")
+
+
+def test_epss_splits_rejected_batches(monkeypatch):
+    from datetime import date as d
+    from edgewatch.http import ClientError
+    from edgewatch.sources import epss
+
+    calls = []
+
+    def fake_get_json(url, params=None, **kw):
+        ids = params["cve"].split(",")
+        calls.append(len(ids))
+        if "CVE-BAD" in ids:
+            raise ClientError(422, url, "bad cve")
+        return {"data": [{"cve": c, "epss": "0.5", "percentile": "0.9"} for c in ids]}
+
+    monkeypatch.setattr(epss, "get_json", fake_get_json)
+    ids = [f"CVE-2024-{i}" for i in range(7)] + ["CVE-BAD"]
+    out = epss.fetch_scores(ids, d(2024, 1, 2))
+    assert set(out) == set(ids) - {"CVE-BAD"}
+    assert out["CVE-2024-0"] == (0.5, 0.9)
+
+
+def test_segments_and_sampling(tmpdb):
+    assert edge.match_pair("tenda", "ac15_firmware", "cpe").segment == "soho"
+    assert edge.match_pair("fortinet", "fortios", "cpe").segment == "core"
+    with connect(tmpdb) as conn:
+        store.upsert_cves(conn, [
+            _cve("CVE-CORE", "2023-01-01T00:00:00+00:00", desc="Fortinet FortiOS bug"),
+            _cve("CVE-SOHO", "2023-01-01T00:00:00+00:00", desc="Tenda AC15 router overflow"),
+            _cve("CVE-POS", "2023-01-01T00:00:00+00:00", desc="Microsoft Windows bug"),
+        ] + [_cve(f"CVE-N{i}", "2023-01-01T00:00:00+00:00", desc="WordPress plugin XSS") for i in range(400)])
+        conn.execute("INSERT INTO kev (cve_id, date_added, ingested_at) VALUES ('CVE-POS','2023-01-05','x')")
+        build_labels(conn, today=date(2026, 11, 1))
+        rows = {r["cve_id"]: dict(r) for r in conn.execute("SELECT * FROM labels")}
+    assert rows["CVE-CORE"]["segment"] == "core" and rows["CVE-CORE"]["in_sample"] == 1
+    assert rows["CVE-SOHO"]["segment"] == "soho"
+    assert rows["CVE-POS"]["in_sample"] == 1 and rows["CVE-POS"]["sample_weight"] == 1
+    sampled = [r for k, r in rows.items() if k.startswith("CVE-N") and r["in_sample"]]
+    assert 10 < len(sampled) < 70              # about 9% of 400
+    assert all(abs(r["sample_weight"] - 1 / 0.09) < 1e-9 for r in sampled)
+
+
+def test_migration_adds_columns(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE labels (cve_id TEXT PRIMARY KEY, published TEXT NOT NULL, is_edge INTEGER NOT NULL, "
+                "kev_date_added TEXT, days_to_kev INTEGER, label_30 INTEGER, label_60 INTEGER, label_90 INTEGER, "
+                "split TEXT NOT NULL, built_at TEXT NOT NULL)")
+    old.close()
+    init_db(path)
+    cols = {r[1] for r in sqlite3.connect(path).execute("PRAGMA table_info(labels)")}
+    assert {"segment", "in_sample", "sample_weight"} <= cols
+
+
+def test_old_labels_rebuilt_before_snapshots(tmp_path, monkeypatch):
+    import sqlite3
+    from edgewatch import pipeline
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE labels (cve_id TEXT PRIMARY KEY, published TEXT NOT NULL, is_edge INTEGER NOT NULL, "
+                "kev_date_added TEXT, days_to_kev INTEGER, label_30 INTEGER, label_60 INTEGER, label_90 INTEGER, "
+                "split TEXT NOT NULL, built_at TEXT NOT NULL)")
+    old.execute("INSERT INTO labels VALUES ('CVE-1','2023-01-01',0,NULL,NULL,0,0,0,'train','x')")
+    old.commit(); old.close()
+    init_db(path)
+    with connect(path) as conn:   # migrated rows must NOT default into the sample
+        assert conn.execute("SELECT in_sample FROM labels").fetchone()[0] == 0
+    calls = []
+    monkeypatch.setattr(pipeline, "connect", lambda *a, **k: connect(path))
+    monkeypatch.setattr(pipeline, "step_tag", lambda: calls.append("tag"))
+    monkeypatch.setattr(pipeline, "step_labels", lambda: calls.append("labels"))
+    pipeline.ensure_current_labels()
+    assert calls == ["tag", "labels"]
+
+
+# ------------------------------------------------------------------ CNA fallback upgrade
+
+def _snap(source):
+    return {"cve_id": "CVE-2022-1", "description": "Exploited in the wild (edited later).",
+            "reference_urls": ["https://vendor/adv", "https://exploit-db.com/exploits/1"],
+            "cvss_version": "3.1", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "cwe_ids": ["CWE-78"], "snapshot_source": source}
+
+
+CNA = {"description_current": "Original vendor text.", "references_current": ["https://vendor/adv"],
+       "cvss_vector": None, "cvss_version": None, "cwe_ids": []}
+
+
+def test_cna_upgrade_replaces_leaky_fields():
+    from edgewatch.pipeline import cna_upgrade
+    new = cna_upgrade(_snap("current_fallback"), CNA)
+    assert new["description"] == "Original vendor text."
+    assert new["reference_urls"] == ["https://vendor/adv"]          # NVD-added exploit link gone
+    assert new["cvss_vector"].startswith("CVSS:3.1") and new["cwe_ids"] == ["CWE-78"]  # kept: CNA gave none
+    assert new["snapshot_source"] == "cna_record"
+
+
+def test_cna_upgrade_desc_only_keeps_day_one_history_fields():
+    from edgewatch.pipeline import cna_upgrade
+    snap = _snap("nvd_history_desc_current")
+    new = cna_upgrade(snap, CNA)
+    assert new["description"] == "Original vendor text."
+    assert new["reference_urls"] == snap["reference_urls"]          # these came from day-one history
+    assert new["snapshot_source"] == "nvd_history_cna_desc"
+
+
+def test_cna_upgrade_needs_a_description():
+    from edgewatch.pipeline import cna_upgrade
+    assert cna_upgrade(_snap("current_fallback"), None) is None
+    assert cna_upgrade(_snap("current_fallback"), {**CNA, "description_current": None}) is None
+
+
+def test_step_cna_fallback_updates_only_fallbacks(tmp_path, monkeypatch):
+    from edgewatch import pipeline
+    path = tmp_path / "s.db"
+    init_db(path)
+    with connect(path) as conn:
+        for cid, src in (("CVE-2022-1", "current_fallback"), ("CVE-2024-2", "nvd_history"),
+                         ("CVE-2022-3", "current_fallback")):
+            conn.execute("INSERT INTO cve_snapshots VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (cid, "x", "current text", '["https://exploit"]', "3.1", "CVSS:3.1/AV:N", '["CWE-1"]', src, 0, "x"))
+        conn.executemany("INSERT INTO labels (cve_id, published, is_edge, split, built_at, in_sample) "
+                         "VALUES (?, '2022-01-01', 0, 'train', 'x', 1)",
+                         [("CVE-2022-1",), ("CVE-2024-2",), ("CVE-2022-3",)])
+        conn.execute("INSERT INTO cve_snapshots VALUES ('CVE-2022-9','x','t','[]',NULL,NULL,'[]','current_fallback',0,'x')")
+    monkeypatch.setattr(pipeline, "connect", lambda *a, **k: connect(path))
+    monkeypatch.setattr(pipeline, "track_run", lambda job, path_=None: __import__("contextlib").nullcontext({}))
+    monkeypatch.setattr(pipeline.cvelist, "fetch_record", lambda cid: {"cid": cid})
+    monkeypatch.setattr(pipeline.cvelist, "parse_record",
+                        lambda rec: None if rec.get("cid") == "CVE-2022-3" else {**CNA})
+    assert pipeline.step_cna_fallback() == 1
+    with connect(path) as conn:
+        rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT cve_id, snapshot_source, description FROM cve_snapshots")}
+    assert rows["CVE-2022-1"] == ("cna_record", "Original vendor text.")
+    assert rows["CVE-2024-2"] == ("nvd_history", "current text")          # untouched
+    assert rows["CVE-2022-3"] == ("current_fallback", "current text")     # no CNA record: left for retry
+    assert rows["CVE-2022-9"][0] == "current_fallback"                    # outside the sample: skipped

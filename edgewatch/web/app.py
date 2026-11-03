@@ -113,6 +113,7 @@ class KevRow(BaseModel):
 class LabelRow(BaseModel):
     window_days: int
     split: str
+    segment: str
     is_edge: int
     total: int
     positives: int | None
@@ -131,6 +132,9 @@ class DatasetSummary(BaseModel):
     tagger_recall_n: int
     snapshots: dict[str, int]
     epss_scored: int
+    primary_window: int
+    modeling_set: int
+    modeling_snapshots: int
     labels: list[LabelRow]
 
 
@@ -179,11 +183,31 @@ def dataset(conn=Depends(db)):
     return queries.dataset_summary(conn)
 
 
+class LeaderboardRow(BaseModel):
+    run_id: int
+    model: str
+    family: str
+    created_at: str
+    final: bool
+    params: dict
+    data: dict
+    metrics: dict | None
+    top_features: list[dict] | None
+
+
+@app.get("/api/models/leaderboard", response_model=list[LeaderboardRow], tags=["models"])
+def models_leaderboard(split: Literal["val", "test"] = "val", conn=Depends(db)):
+    """Latest run of each model, graded on core edge, ranked by recall at a 10% review budget.
+    The test split only has numbers after the one-time `edgewatch evaluate --final`."""
+    from ..modeling.runner import leaderboard
+    return leaderboard(conn, split)
+
+
 # ------------------------------------------------------------ pages
 
 NAV = [
     ("brief", "Today's brief", "Week 5"),
-    ("performance", "Model performance", "Week 2"),
+    ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
     ("health", "System health", "Week 3"),
 ]
@@ -199,6 +223,15 @@ def landscape_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "landscape.html", {
         "nav": NAV, "active": "landscape",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/performance", response_class=HTMLResponse, include_in_schema=False)
+def performance_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "performance.html", {
+        "nav": NAV, "active": "performance", "window": settings.primary_window,
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

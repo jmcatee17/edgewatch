@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Model performance · EdgeWatch{% endblock %}
+{% block crumb %}Model performance{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Model performance</h1>
+    <p>Every candidate graded the same way: core edge CVEs, exploited within {{ window }} days, ranked by recall at a 10% review budget.</p>
+  </div>
+  <div class="seg" id="split" role="group" aria-label="Split">
+    <button data-v="val" aria-pressed="true">Validation</button>
+    <button data-v="test" aria-pressed="false">Test · final</button>
+  </div>
+</div>
+
+<div id="banner"></div>
+
+<div class="board">
+  <section class="panel span-12">
+    <div class="kpis">
+      <div class="kpi"><div class="label">Leader</div><div class="row"><div class="value" id="k-leader">–</div></div><div class="note" id="k-leader-note"></div></div>
+      <div class="kpi"><div class="label">Recall @ 10% reviewed</div><div class="row"><div class="value" id="k-recall">–</div></div><div class="note" id="k-recall-note"></div></div>
+      <div class="kpi"><div class="label">vs EPSS</div><div class="row"><div class="value" id="k-epss">–</div></div><div class="note" id="k-epss-note"></div></div>
+      <div class="kpi"><div class="label">Graded set</div><div class="row"><div class="value" id="k-set">–</div></div><div class="note" id="k-set-note"></div></div>
+    </div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Leaderboard</h2><span class="hint">latest run of each model · bars show the 90% range from resampling weeks</span></div>
+    <div class="panel-body flush scroll" id="t-board"></div>
+  </section>
+
+  <section class="panel span-7">
+    <div class="panel-head">
+      <h2>Catch curve</h2><span class="hint">share of exploited CVEs caught vs share reviewed</span>
+      <div class="tools"><div class="key" id="curve-key"></div></div>
+    </div>
+    <div class="panel-body"><div class="chart tall"><canvas id="c-curve" role="img" aria-label="Recall by review budget for each model"></canvas></div></div>
+  </section>
+
+  <section class="panel span-5">
+    <div class="panel-head"><h2>Warning time</h2><span class="hint">exploited CVEs caught in the top 10%</span>
+      <div class="tools"><div class="key"><span><i style="background:var(--edge)"></i>Warned</span><span><i style="background:var(--other)"></i>Zero-day</span></div></div>
+    </div>
+    <div class="panel-body"><div class="chart tall"><canvas id="c-lead" role="img" aria-label="Caught CVEs with and without warning per model"></canvas></div></div>
+  </section>
+
+  <section class="panel span-6">
+    <div class="panel-head"><h2>Calibration</h2><span class="hint">predicted vs observed rate · probability models only</span>
+      <div class="tools"><div class="key" id="cal-key"></div></div>
+    </div>
+    <div class="panel-body"><div class="chart"><canvas id="c-cal" role="img" aria-label="Calibration of probability models"></canvas></div></div>
+  </section>
+
+  <section class="panel span-6">
+    <div class="panel-head"><h2>What the tabular model uses</h2><span class="hint">permutation importance on validation</span></div>
+    <div class="panel-body"><div class="chart"><canvas id="c-feat" role="img" aria-label="Tabular model feature importance"></canvas></div></div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Selection rule</h2><span class="hint">fixed before training · applied on validation only</span></div>
+    <div class="panel-body" id="rule"></div>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/performance.js"></script>
+{% endblock %}

@@ -1,0 +1,112 @@
+"""The shared modeling dataset. Every model (baselines, encoder, LLM) reads
+the same rows and the same day-one facts from here, so comparisons are fair.
+
+One row per CVE in the modeling sample (labels.in_sample = 1). Text and CVSS
+come from the publication-day snapshot; when a CVE has no snapshot yet, the
+current record is used and `snapshot_source` says so ("none"), so results can
+be checked with and without those rows.
+"""
+from __future__ import annotations
+
+import bisect
+import json
+import sqlite3
+from datetime import date, timedelta
+
+import pandas as pd
+
+from ..config import settings
+from ..edge import norm_key
+from .cvss import base_score
+
+SPLITS = ("train", "val", "test", "live")
+
+
+def load_frame(conn: sqlite3.Connection, window: int | None = None,
+               splits: tuple[str, ...] = SPLITS) -> pd.DataFrame:
+    window = window or settings.primary_window
+    rows = conn.execute(
+        f"""
+        SELECT l.cve_id, l.published, l.split, l.segment, l.is_edge, l.sample_weight,
+               l.label_{window} AS label, l.kev_date_added, l.days_to_kev,
+               c.vendor, c.product, c.edge_vendor, c.edge_category, c.cpe_pairs, c.cna_affected,
+               c.cvss_score AS cvss_score_current, c.assigner,
+               COALESCE(s.description, c.description_current)   AS description,
+               COALESCE(s.reference_urls, c.references_current)  AS reference_urls,
+               CASE WHEN s.cve_id IS NULL THEN c.cvss_version ELSE s.cvss_version END AS cvss_version,
+               CASE WHEN s.cve_id IS NULL THEN c.cvss_vector  ELSE s.cvss_vector  END AS cvss_vector,
+               COALESCE(s.cwe_ids, c.cwe_ids)                    AS cwe_ids,
+               COALESCE(s.snapshot_source, 'none')               AS snapshot_source,
+               e.epss, e.score_date AS epss_date
+        FROM labels l
+        JOIN cves c ON c.cve_id = l.cve_id
+        LEFT JOIN cve_snapshots s ON s.cve_id = l.cve_id
+        LEFT JOIN epss_at_publication e ON e.cve_id = l.cve_id
+        WHERE l.in_sample = 1 AND l.split IN ({",".join("?" * len(splits))})
+        """, splits).fetchall()
+    df = pd.DataFrame([dict(r) for r in rows])
+    if df.empty:
+        return df
+    df["published"] = pd.to_datetime(df["published"]).dt.date
+    for col in ("reference_urls", "cwe_ids", "cpe_pairs", "cna_affected"):
+        df[col] = df[col].map(lambda v: json.loads(v) if v else [])
+    df["description"] = df["description"].fillna("")
+    for col in ("cvss_vector", "cvss_version", "edge_vendor", "edge_category", "vendor", "product"):
+        df[col] = df[col].astype(object).where(df[col].notna(), None)   # NaN -> None
+    df["cvss_day1"] = [base_score(v, ver) for v, ver in zip(df["cvss_vector"], df["cvss_version"])]
+    # v4-only or missing vectors: fall back to the stored score
+    df["cvss_day1"] = df["cvss_day1"].fillna(df["cvss_score_current"])
+    df["vendor_key"] = [_vendor_key(r) for r in df.itertuples()]
+    _add_vendor_history(conn, df)
+    df["week"] = [d - timedelta(days=d.weekday()) for d in df["published"]]
+    return df.sort_values(["published", "cve_id"]).reset_index(drop=True)
+
+
+def _vendor_key(r) -> str:
+    if r.edge_vendor:
+        return norm_key(r.edge_vendor)
+    if r.cpe_pairs:
+        return norm_key(r.cpe_pairs[0][0])
+    if r.cna_affected:
+        return norm_key(r.cna_affected[0][0])
+    return norm_key(r.vendor) or "unknown"
+
+
+def _add_vendor_history(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
+    """How many KEV entries the vendor had BEFORE this CVE's publication date.
+
+    Strictly earlier dates only, so a CVE's own KEV listing (or any later one)
+    can never leak into its features.
+    """
+    by_vendor: dict[str, list[date]] = {}
+    for vp, added in conn.execute("SELECT vendor_project, date_added FROM kev"):
+        by_vendor.setdefault(norm_key(vp), []).append(date.fromisoformat(added))
+    for dates in by_vendor.values():
+        dates.sort()
+    prior, prior_365 = [], []
+    for key, pub in zip(df["vendor_key"], df["published"]):
+        dates = by_vendor.get(key, [])
+        n = bisect.bisect_left(dates, pub)                       # added strictly before pub
+        n_365 = n - bisect.bisect_left(dates, pub - timedelta(days=365))
+        prior.append(n)
+        prior_365.append(n_365)
+    df["vendor_prior_kev"] = prior
+    df["vendor_prior_kev_365d"] = prior_365
+
+
+def coverage(df: pd.DataFrame) -> dict:
+    """How much of the data uses true day-one snapshots (reported with every run)."""
+    out = {}
+    for split, g in df.groupby("split"):
+        out[split] = {
+            "rows": int(len(g)),
+            "snapshot_share": round(float((g["snapshot_source"] != "none").mean()), 4),
+            "history_share": round(float((g["snapshot_source"] == "nvd_history").mean()), 4),
+            # rows whose text is the CNA's record (no NVD history before Nov 2023)
+            "cna_share": round(float(g["snapshot_source"].isin(["cna_record", "nvd_history_cna_desc"]).mean()), 4),
+            # rows still on today's NVD record: the leak-prone ones
+            "current_share": round(float(g["snapshot_source"].isin(["current_fallback", "nvd_history_desc_current", "none"]).mean()), 4),
+            "epss_share_core": round(float(g.loc[g.segment == "core", "epss"].notna().mean()), 4)
+            if (g.segment == "core").any() else None,
+        }
+    return out

@@ -217,3 +217,15 @@ footer a { color: var(--text-2); }
   .spark { display: none; }
   .panel-head .hint, .panel-head .key { display: none; }
 }
+
+/* ------------------------------------------------------------ performance page */
+.ci { position: relative; display: inline-block; width: 120px; height: 10px; vertical-align: middle; background: var(--inset); border-radius: 1px; }
+.ci-range { position: absolute; top: 3px; height: 4px; background: rgba(76, 144, 240, 0.45); border-radius: 1px; }
+.ci-point { position: absolute; top: 0; width: 2px; height: 10px; margin-left: -1px; background: var(--text); }
+.ci-text { margin-left: 8px; color: var(--text-3); }
+.dot-key { display: inline-block; width: 8px; height: 8px; border-radius: 1px; margin-right: 8px; vertical-align: 0; }
+.rule-row { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; color: var(--text-2); border-bottom: 1px solid var(--grid); }
+.rule-row:last-child { border-bottom: 0; }
+.rule-row b { color: var(--text); font-weight: 600; }
+.rule-mark { flex: none; width: 18px; text-align: center; font-family: var(--mono); color: var(--text-3); }
+.rule-mark.ok { color: var(--good); } .rule-mark.no { color: var(--crit); }

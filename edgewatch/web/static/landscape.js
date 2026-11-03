@@ -185,32 +185,34 @@
   async function loadReadiness() {
     const d = await api("/api/dataset/summary");
     text("rules-version", `Edge rules ${d.rules_version}`);
-    const snaps = Object.values(d.snapshots).reduce((a, b) => a + b, 0);
     set("ready-stats", [
       [fmt(d.cves_nvd), "CVEs loaded from NVD"],
-      [fmt(d.edge_in_scope), "Edge CVEs in scope since Nov 2021"],
+      [fmt(d.edge_in_scope), "Core edge CVEs in scope since Nov 2021"],
       [d.tagger_recall == null ? "–" : pct(d.tagger_recall, 1), `Tagger recall on edge KEV · n=${fmt(d.tagger_recall_n)}`],
-      [`${fmt(snaps)} / ${fmt(d.epss_scored)}`, "Publication snapshots / EPSS scores"],
+      [`${fmt(d.modeling_snapshots)} / ${fmt(d.modeling_set)}`, "Modeling set: publication snapshots done"],
     ].map(([v, l]) => `<div class="stat"><b>${v}</b><span>${esc(l)}</span></div>`).join(""));
+
+    const splits = ["train", "val", "test", "live"];
+    const groups = [["core", "Core edge", "graded"], ["soho", "Consumer routers", "tracked"], ["all", "All CVEs", "training"]];
+    const cell = (g, sp, k) => d.labels.filter((r) => r.split === sp && (g === "all" || r.segment === g))
+      .reduce((a, r) => a + (r[k] || 0), 0);
 
     if (!d.labels.length) {
       set("ready-callout", `<div class="notice">No labels yet. Load NVD with <code>edgewatch backfill</code>, then <code>edgewatch labels</code>. The panels above need only the KEV catalog.</div>`);
     } else {
-      const train = d.labels.filter((r) => r.split === "train");
-      const best = train.reduce((a, r) => ((r.positives || 0) > (a?.positives || 0) ? r : a), null);
-      const ok = best && best.positives >= 200;
-      set("ready-callout", `<div class="notice ${ok ? "ok" : "warn"}">${ok
-        ? `Checkpoint met: ${fmt(best.positives)} edge positives in train at the ${best.window_days}-day window.`
-        : `Below target: best window has ${fmt(best?.positives || 0)} edge positives in train (target ≈200). Try a longer window or widen the edge definition.`}</div>`);
+      const core = cell("core", "train", "positives"), all = cell("all", "train", "positives");
+      const ok = all >= 200;
+      set("ready-callout", `<div class="notice ${ok ? "ok" : "warn"}">${d.primary_window}-day label · ` +
+        `train positives: <b>${fmt(all)}</b> across all CVEs (model learns from these), <b>${fmt(core)}</b> in core edge (model is graded on these). ` +
+        (ok ? "Checkpoint met." : "Below the ≈200 target.") + `</div>`);
     }
-    const order = { train: 0, val: 1, test: 2, live: 3 };
-    const rows = d.labels.slice().sort((a, b) => a.window_days - b.window_days || order[a.split] - order[b.split]);
-    table("t-labels", [["Window"], ["Split"], ["Positives", "num"], ["Negatives", "num"], ["Pending", "num"], ["Positive rate", "num"]],
-      rows.map((r) => {
-        const done = (r.positives || 0) + (r.negatives || 0);
-        return [`<span class="mono">${r.window_days}d</span>`, `<span class="tag">${esc(r.split)}</span>`, fmt(r.positives || 0),
-                fmt(r.negatives || 0), fmt(r.pending || 0), done ? pct((r.positives || 0) / done, 2) : "–"];
-      }), "Labels appear after the NVD backfill");
+    table("t-labels", [["Segment"], ["Role"], ...splits.map((s) => [`${s} pos / neg`, "num"]), ["Train rate", "num"]],
+      d.labels.length ? groups.map(([g, name, role]) => {
+        const p = cell(g, "train", "positives"), n = cell(g, "train", "negatives");
+        return [`<span class="strong">${name}</span>`, `<span class="tag">${role}</span>`,
+          ...splits.map((sp) => `${fmt(cell(g, sp, "positives"))} / ${fmt(cell(g, sp, "negatives"))}`),
+          p + n ? pct(p / (p + n), 2) : "–"];
+      }) : [], "Labels appear after the NVD backfill");
   }
 
   // ---------------------------------------------------------------- wiring

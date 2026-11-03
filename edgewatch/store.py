@@ -10,12 +10,12 @@ CVE_COLS = (
     "cve_id", "published", "last_modified", "source", "vuln_status", "assigner", "vendor", "product",
     "cpe_pairs", "cna_affected", "description_current", "cvss_version", "cvss_score", "cvss_vector",
     "cvss_severity", "cwe_ids", "references_current", "is_edge", "edge_vendor", "edge_category",
-    "edge_rule", "ingested_at",
+    "edge_rule", "edge_segment", "ingested_at",
 )
 KEV_COLS = (
     "cve_id", "vendor_project", "product", "vulnerability_name", "date_added", "short_description",
     "required_action", "due_date", "known_ransomware", "cwes", "notes", "catalog_version",
-    "is_edge", "edge_vendor", "edge_category", "edge_rule", "ingested_at",
+    "is_edge", "edge_vendor", "edge_category", "edge_rule", "edge_segment", "ingested_at",
 )
 
 
@@ -36,6 +36,7 @@ def tag_cve(rec: dict) -> dict:
     rec["edge_vendor"] = m.vendor if m else None
     rec["edge_category"] = m.category if m else None
     rec["edge_rule"] = m.rule if m else None
+    rec["edge_segment"] = m.segment if m else None
     pairs = cpes or cna
     pair = (None, None)
     if pairs:
@@ -70,7 +71,8 @@ def upsert_kev(conn: sqlite3.Connection, entries: list[dict]) -> int:
                                f"{e['vulnerability_name']} {e['short_description']}"))
         e = {**e, "cwes": j(e["cwes"]), "is_edge": int(m is not None),
              "edge_vendor": m.vendor if m else None, "edge_category": m.category if m else None,
-             "edge_rule": m.rule if m else None, "ingested_at": now}
+             "edge_rule": m.rule if m else None, "edge_segment": m.segment if m else None,
+             "ingested_at": now}
         rows.append(tuple(e[c] for c in KEV_COLS))
     conn.executemany(_upsert_sql("kev", KEV_COLS), rows)
     return len(rows)
@@ -87,10 +89,10 @@ def retag_all(conn: sqlite3.Connection) -> dict:
             rec[c] = unj(rec[c], [])
         rec = tag_cve(rec)
         conn.execute(
-            "UPDATE cves SET is_edge=?, edge_vendor=?, edge_category=?, edge_rule=?, vendor=?, product=? "
-            "WHERE cve_id=?",
+            "UPDATE cves SET is_edge=?, edge_vendor=?, edge_category=?, edge_rule=?, edge_segment=?, "
+            "vendor=?, product=? WHERE cve_id=?",
             (rec["is_edge"], rec["edge_vendor"], rec["edge_category"], rec["edge_rule"],
-             rec["vendor"], rec["product"], rec["cve_id"]))
+             rec["edge_segment"], rec["vendor"], rec["product"], rec["cve_id"]))
         n += 1
     edge_cves = conn.execute("SELECT COUNT(*) FROM cves WHERE is_edge=1").fetchone()[0]
     edge_kev = conn.execute("SELECT COUNT(*) FROM kev WHERE is_edge=1").fetchone()[0]

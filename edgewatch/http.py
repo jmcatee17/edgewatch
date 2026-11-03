@@ -30,6 +30,14 @@ def session() -> requests.Session:
     return _session
 
 
+class ClientError(RuntimeError):
+    """A 4xx answer other than 429: retrying the same request won't help."""
+
+    def __init__(self, status: int, url: str, body: str):
+        super().__init__(f"HTTP {status} from {url}: {body[:300]}")
+        self.status, self.body = status, body
+
+
 def get_json(url: str, params: dict | None = None, headers: dict | None = None,
              retries: int = 6, timeout: int = 60):
     host = urlparse(url).hostname or ""
@@ -48,6 +56,8 @@ def get_json(url: str, params: dict | None = None, headers: dict | None = None,
                 return r.json()
             if r.status_code == 404:
                 return None
+            if 400 <= r.status_code < 500 and r.status_code not in (403, 429):
+                raise ClientError(r.status_code, r.url, r.text)
             # NVD answers 403/429/503 when throttling or busy
             log.warning("%s: HTTP %s (attempt %d)", host, r.status_code, attempt + 1)
         time.sleep(min(60, 2 ** attempt * 3))

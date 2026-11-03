@@ -4,7 +4,35 @@ Early warning for exploitation of edge devices (firewalls, VPNs, routers, gatewa
 A daily pipeline collects CVEs, CISA KEV, and EPSS; a FastAPI dashboard shows the
 data, and from Week 2 on, the model's predictions and accuracy.
 
-This is the **Week 1** build: data pipeline, labels, and the Threat landscape page.
+Built so far: data pipeline and labels (Week 1); scoring code, baselines and the
+Model performance page (Week 2); ModernBERT encoder track (Week 3, Track A).
+
+## Launch the dashboard
+
+Open Terminal and run:
+
+```bash
+cd ~/Desktop/generative_ai/edgewatch
+source .venv/bin/activate      # prompt should now start with (.venv)
+export PYTHONPATH="$PWD"       # needed on macOS; see Troubleshooting
+edgewatch serve
+```
+
+Then open **http://127.0.0.1:8000** in your browser.
+
+| Page | Address |
+|---|---|
+| Threat landscape | http://127.0.0.1:8000/landscape |
+| Model performance | http://127.0.0.1:8000/performance |
+| API reference (interactive) | http://127.0.0.1:8000/docs |
+
+- Stop it with **Ctrl-C** in that Terminal window.
+- The `source` and `export` lines are needed in **every new Terminal window or tab**.
+- The dashboard only reads the database, so it can run while another tab runs pipeline
+  commands. Refresh the page to see new data.
+- Other options: `edgewatch serve --port 8080` (different port),
+  `edgewatch serve --reload` (restarts automatically when you edit code).
+- If the Model performance page is empty, run `edgewatch evaluate` first.
 
 ## Setup (macOS)
 
@@ -13,7 +41,7 @@ cd edgewatch
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env          # then paste your NVD API key into .env
-pytest -q                     # 30 tests, all should pass
+pytest -q                     # all tests should pass
 ```
 
 Get a free NVD API key at https://nvd.nist.gov/developers/request-an-api-key.
@@ -21,18 +49,51 @@ Without one, NVD allows 5 requests per 30 seconds and the backfill takes hours.
 
 ## First run
 
+Quickest: `bash scripts/first_run.sh` does everything below (asks for the NVD key once).
+
+Step by step:
+
 ```bash
 edgewatch kev          # CISA KEV catalog (seconds)
 edgewatch backfill     # every CVE published since Nov 2021 from NVD (~15-30 min with a key; resumable)
 edgewatch fill-gaps    # KEV CVEs older than the backfill, from the CVE List on GitHub (~5 min)
-edgewatch snapshots    # each edge CVE as it looked 1 day after publication (~1 request per CVE)
+edgewatch snapshots    # each modeled CVE as it looked 1 day after publication (~1 request per CVE)
+edgewatch cna-fallback # pre-Nov-2023 CVEs: use the vendor's original CVE List record (~15 min)
 edgewatch epss         # EPSS score near publication for each edge CVE
 edgewatch labels       # 30/60/90-day labels and train/val/test splits
 edgewatch status       # counts + the Week 1 checkpoint
+edgewatch evaluate     # train/grade the baselines on validation (Model performance page)
 edgewatch serve        # dashboard at http://127.0.0.1:8000, API docs at /docs
 ```
 
 After that, `edgewatch daily` runs everything incrementally.
+
+## Week 3, Track A: ModernBERT + classification head
+
+A pretrained encoder (ModernBERT-base, ~150M parameters) reads each CVE's day-one
+text, and a one-output classification head turns it into an exploitation
+probability. All weights are fine-tuned on the Mac's GPU (MPS).
+
+```bash
+pip install -e ".[dev,encoder]"          # PyTorch + Hugging Face transformers (once)
+edgewatch show-text                      # the exact text the model reads, for 3 exploited CVEs
+edgewatch train-encoder --name encoder-smoke --limit 2000 --epochs 1   # ~3 min: checks the GPU path
+edgewatch train-encoder                  # full run, about 15-25 min on an M4 Pro
+```
+
+- The first run downloads ModernBERT (~600 MB) from Hugging Face.
+- Results print at the end and appear on the Model performance page next to the baselines.
+- Weights are saved to `models/<name>-run<id>/` (not committed to git).
+- Try variants with `--name`, e.g. `--name encoder-lr2e5 --lr 2e-5`, or
+  `--name encoder-recent --train-from 2023-11-01` (only CVEs with true NVD day-one history).
+- If the GPU path errors, add `--device cpu` (much slower) and send the error.
+
+How it is trained (all fixed before looking at validation):
+- **Balance:** exploited CVEs are ~0.3% of the weighted data, so each batch is drawn
+  with about 20% exploited CVEs (`--pos-share`); negatives keep their sample weights.
+- **Epoch choice:** made on a dev slice, the last 3 months of training data, never on validation.
+- **Probabilities:** shifted back to the real base rate after oversampling, so the
+  calibration chart is honest. Ranking is unaffected.
 
 ## Schedule the daily job
 
@@ -55,8 +116,15 @@ These rules matter more than any model choice in Weeks 2–4:
   products, or the description. Tagging from KEV would put mostly positives in scope.
 - **The model sees publication-time text.** `cve_snapshots` replays NVD change history
   up to publication + 1 day, so exploit links and edited descriptions added later are
-  excluded. `snapshot_source` records where each row came from; `current_fallback`
-  rows (no usable history) can be measured or dropped in Week 2.
+  excluded. `snapshot_source` records where each row came from:
+  - `nvd_history`: true day-one record (all CVEs published from about Nov 2023).
+  - `cna_record`: NVD has no change history before about Nov 2023, so these rows use the
+    vendor's (CNA's) own record from the CVE List instead. Exploit links, KEV notes and
+    NVD's later references live in NVD/CISA data, not the vendor's record, so this
+    removes most leakage. Run `edgewatch cna-fallback` (snapshots also runs it).
+  - `nvd_history_cna_desc`: day-one references/CVSS from history, vendor's description.
+  - `current_fallback`: today's NVD record, the leak-prone case; `edgewatch evaluate`
+    warns when more than 10% of a split is in this state.
 - **Only CVEs published after KEV launch (2021-11-03)** get labels; the launch seed
   list was old, famous CVEs.
 - **Only NVD-sourced CVEs** get labels; CVE List gap-fills exist because a CVE is in KEV.
@@ -87,6 +155,21 @@ edgewatch/
 tests/
 deploy/               launchd job
 ```
+
+## Troubleshooting
+
+- **`zsh: command not found: edgewatch`**: the virtual environment isn't active in this
+  window. Run `source .venv/bin/activate` from the project folder.
+- **`ModuleNotFoundError: No module named 'edgewatch'`**: run `export PYTHONPATH="$PWD"`
+  from the project folder. Python 3.13 skips the editable-install link file when macOS
+  marks it hidden, which happens in Desktop and Documents.
+- **`Address already in use`**: the dashboard is already running in another window.
+  Use that one, stop it with Ctrl-C, or pick another port with `--port 8080`.
+- **`Operation not permitted`** when running scripts: run `xattr -cr .` in the project
+  folder, or give Terminal access under System Settings → Privacy & Security →
+  Files & Folders.
+- **The browser can't connect**: check that `edgewatch serve` is still running and use
+  `http://127.0.0.1:8000`, not `https://`.
 
 ## Database
 

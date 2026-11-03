@@ -40,6 +40,13 @@ class Settings:
 
     # Label windows (days from publication to KEV addition) to compare in Week 1.
     label_windows: tuple[int, ...] = (30, 60, 90)
+    # The label the model is trained and graded on (the others stay for comparison).
+    primary_window: int = int(os.environ.get("EDGEWATCH_PRIMARY_WINDOW", "30"))
+
+    # Modeling sample: every core-edge CVE and every exploited CVE, plus this share
+    # of everything else (chosen by a stable hash, so re-runs pick the same CVEs).
+    # Sampled rows carry weight 1/rate so metrics and training can undo the sampling.
+    neg_sample_rate: float = float(os.environ.get("EDGEWATCH_NEG_SAMPLE_RATE", "0.09"))
 
     # The model sees each CVE as it looked this many days after publication.
     snapshot_grace_days: int = int(os.environ.get("EDGEWATCH_SNAPSHOT_GRACE_DAYS", "1"))

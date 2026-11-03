@@ -53,6 +53,7 @@ class VendorRule:
     names_regex: re.Pattern | None
     products: list[ProductRule] = field(default_factory=list)
     exclude: re.Pattern | None = None
+    segment: str = "core"
 
     def match_product(self, product_text: str) -> str | None:
         """Return the category if the normalized product text matches."""
@@ -71,6 +72,7 @@ class EdgeMatch:
     vendor: str
     category: str
     rule: str  # which evidence matched: cpe | cna_affected | kev | description
+    segment: str = "core"  # core | soho
 
 
 @lru_cache(maxsize=4)
@@ -87,6 +89,7 @@ def load_rules(path: str | None = None) -> tuple[str, list[VendorRule]]:
                 else None,
                 products=[ProductRule(p["category"], _token_regex(p["patterns"])) for p in v["product"]],
                 exclude=_token_regex(v.get("exclude", [])),
+                segment=v.get("segment", "core"),
             )
         )
     return data.get("version", "unversioned"), rules
@@ -109,7 +112,7 @@ def match_pair(vendor: str, product: str, rule_name: str) -> EdgeMatch | None:
     if r is None:
         return None
     cat = r.match_product(norm_text(product))
-    return EdgeMatch(r.name, cat, rule_name) if cat else None
+    return EdgeMatch(r.name, cat, rule_name, r.segment) if cat else None
 
 
 def match_text(text: str, rule_name: str = "description") -> EdgeMatch | None:
@@ -121,7 +124,7 @@ def match_text(text: str, rule_name: str = "description") -> EdgeMatch | None:
         if r.names_regex and r.names_regex.search(t):
             cat = r.match_product(t)
             if cat:
-                return EdgeMatch(r.name, cat, rule_name)
+                return EdgeMatch(r.name, cat, rule_name, r.segment)
     return None
 
 
@@ -150,7 +153,7 @@ def classify(
         if r:
             cat = r.match_product(norm_text(extra_text))
             if cat:
-                return EdgeMatch(r.name, cat, "kev")
+                return EdgeMatch(r.name, cat, "kev", r.segment)
     # Description only when there are no structured product facts to go on;
     # if NVD or the CNA listed products and none were edge, trust that over free text.
     if description and not cpe_pairs and not cna_affected:
