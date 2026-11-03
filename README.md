@@ -4,6 +4,9 @@ Early warning for exploitation of edge devices (firewalls, VPNs, routers, gatewa
 A daily pipeline collects CVEs, CISA KEV, and EPSS; a FastAPI dashboard shows the
 data, and from Week 2 on, the model's predictions and accuracy.
 
+For how everything fits together (data flow, schema, leakage controls, training,
+backend and frontend), see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
 Built so far: data pipeline and labels (Week 1); scoring code, baselines and the
 Model performance page (Week 2); ModernBERT encoder track (Week 3, Track A).
 

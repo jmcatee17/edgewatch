@@ -1,0 +1,919 @@
+# EdgeWatch architecture
+
+A developer's guide to how EdgeWatch works: what each part does, how data moves
+through it, why the leakage rules exist, how models are trained and graded, and
+how the dashboard is served. For setup and day-to-day commands, see the
+[README](../README.md).
+
+**Contents**
+
+1. [What the system does](#1-what-the-system-does)
+2. [System overview](#2-system-overview)
+3. [Repository layout](#3-repository-layout)
+4. [Configuration](#4-configuration)
+5. [Data sources and the HTTP client](#5-data-sources-and-the-http-client)
+6. [Storage](#6-storage)
+7. [The pipeline](#7-the-pipeline)
+8. [Edge-device tagging](#8-edge-device-tagging)
+9. [Labels, splits, segments and sampling](#9-labels-splits-segments-and-sampling)
+10. [Leakage controls](#10-leakage-controls)
+11. [Modeling](#11-modeling)
+12. [Evaluation and model selection](#12-evaluation-and-model-selection)
+13. [Backend (FastAPI)](#13-backend-fastapi)
+14. [Frontend](#14-frontend)
+15. [Command line reference](#15-command-line-reference)
+16. [Testing](#16-testing)
+17. [Operations](#17-operations)
+18. [Extending the system](#18-extending-the-system)
+19. [Known limitations and roadmap](#19-known-limitations-and-roadmap)
+
+---
+
+## 1. What the system does
+
+EdgeWatch predicts which newly published vulnerabilities (CVEs) in **edge
+devices** (firewalls, VPN gateways, routers, application gateways, email
+gateways and their management planes) will be confirmed as exploited by CISA
+within **30 days** of publication.
+
+- **Ground truth** is the CISA Known Exploited Vulnerabilities (KEV) catalog. A
+  CVE is a positive if KEV added it within 30 days of its publication date
+  (60 and 90 days are kept for comparison).
+- **Inputs** are only what was knowable on publication day: the CVE record as it
+  looked one day after publication, plus the vendor's KEV history before that date.
+- **Output** is a ranked list (and a probability) for each new edge CVE, so an
+  analyst can spend scarce attention where exploitation is most likely.
+- **Comparison** is against EPSS (FIRST's Exploit Prediction Scoring System) and
+  CVSS severity, the scores most teams use today.
+
+Everything runs locally on one Mac (24 GB Apple Silicon): SQLite for storage,
+FastAPI for the dashboard, PyTorch on the Apple GPU (MPS) for training.
+
+---
+
+## 2. System overview
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        NVD[NVD CVE API 2.0<br/>+ change history]
+        KEV[CISA KEV catalog]
+        CVL[CVE List<br/>cvelistV5 on GitHub]
+        EPSS[FIRST EPSS API]
+    end
+
+    subgraph Pipeline["Pipeline (edgewatch CLI, launchd daily)"]
+        ING[ingest<br/>kev · backfill · update · fill-gaps]
+        TAG[edge tagging<br/>edge_devices.toml]
+        LAB[labels + splits<br/>+ modeling sample]
+        SNAP[day-one snapshots<br/>+ CNA fallback]
+        EP[EPSS at publication]
+    end
+
+    DB[(SQLite<br/>data/edgewatch.db)]
+
+    subgraph Modeling
+        DS[shared dataset<br/>modeling/data.py]
+        BL[baselines<br/>CVSS · EPSS · tabular]
+        ENC[encoder<br/>ModernBERT + head]
+        MET[scoring code<br/>metrics.py]
+        REG[(model registry<br/>model_runs · predictions)]
+    end
+
+    subgraph Web["Dashboard (FastAPI, read-only)"]
+        API["/api/* JSON"]
+        UI[pages<br/>landscape · performance]
+    end
+
+    NVD --> ING
+    KEV --> ING
+    CVL --> ING
+    ING --> TAG --> LAB --> SNAP
+    NVD --> SNAP
+    CVL --> SNAP
+    EPSS --> EP
+    ING & TAG & LAB & SNAP & EP --> DB
+    DB --> DS --> BL & ENC --> MET --> REG
+    REG --> DB
+    DB --> API --> UI
+```
+
+**Design principles**
+
+- **The pipeline writes; the web app only reads.** The dashboard opens SQLite
+  read-only, never runs models, and never competes with training for memory.
+  SQLite's WAL mode lets the two run at the same time.
+- **Every step is idempotent and resumable.** Re-running a step skips work
+  already done. Long steps (backfill, snapshots) can be stopped with Ctrl-C.
+- **Leakage is designed out, not cleaned up later.** Every model input comes
+  from publication-day data; the label comes only from KEV. See section 10.
+- **One grading function for every model.** Baselines, the encoder and the LLM
+  are scored by the same code on the same rows (section 12).
+
+---
+
+## 3. Repository layout
+
+```
+edgewatch/
+├── README.md                    setup, commands, troubleshooting
+├── docs/ARCHITECTURE.md         this file
+├── pyproject.toml               package, dependencies, extras ([dev], [encoder]), pytest config
+├── .env.example                 configuration template (copy to .env)
+├── scripts/first_run.sh         one-shot setup + full data load
+├── deploy/com.edgewatch.daily.plist   macOS launchd job for the daily run
+├── data/                        SQLite database (git-ignored)
+├── models/                      saved fine-tuned weights (git-ignored)
+├── edgewatch/
+│   ├── cli.py                   `edgewatch <command>` entry point (argparse)
+│   ├── config.py                Settings from environment / .env
+│   ├── db.py                    schema, migrations, connections, run tracking
+│   ├── http.py                  shared HTTP session: rate limits, retries
+│   ├── pipeline.py              pipeline steps (each `step_*` is one command)
+│   ├── store.py                 writes: upserts, edge tagging on the way in
+│   ├── edge.py                  edge-device matching engine
+│   ├── edge_devices.toml        the edge definition (vendors, products, segments)
+│   ├── labels.py                labels, splits, segments, modeling sample
+│   ├── queries.py               read-only queries behind the dashboard
+│   ├── sources/
+│   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
+│   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
+│   │   ├── cvelist.py           CVE Program records (CNA container only)
+│   │   └── epss.py              FIRST EPSS API, batch splitting on rejects
+│   ├── modeling/
+│   │   ├── data.py              the shared modeling dataset (one row per sampled CVE)
+│   │   ├── cvss.py              CVSS v2/v3 base-score calculator
+│   │   ├── features.py          85 tabular features
+│   │   ├── text.py              the day-one text both text models read
+│   │   ├── baselines.py         CVSS, EPSS, tabular gradient boosting
+│   │   ├── encoder.py           ModernBERT + classification head (Track A)
+│   │   ├── metrics.py           the scoring code
+│   │   └── runner.py            fit → score → grade → register
+│   └── web/
+│       ├── app.py               FastAPI app: JSON API + server-rendered pages
+│       ├── templates/           Jinja2: base.html, landscape.html, performance.html
+│       └── static/              app.css, landscape.js, performance.js, vendor/chart.umd.min.js
+└── tests/
+    ├── test_pipeline.py         tagging, parsing, snapshots, labels, sampling, migrations, CNA fallback
+    ├── test_modeling.py         CVSS math, metrics, ties, bootstrap, tabular baseline
+    ├── test_encoder.py          text rendering; end-to-end encoder run with a tiny model
+    └── test_api.py              API contracts on a seeded database
+```
+
+About 3,000 lines of Python, plus the dashboard's HTML, CSS and JavaScript.
+
+---
+
+## 4. Configuration
+
+`edgewatch/config.py` reads environment variables, loading `.env` from the
+project root first (without overriding variables already set). All settings
+live on a frozen `Settings` dataclass, imported as `settings`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NVD_API_KEY` | none | NVD key. Raises the limit from 5 to 50 requests per 30 s |
+| `EDGEWATCH_DB` | `data/edgewatch.db` | SQLite path |
+| `EDGEWATCH_USER_AGENT` | `edgewatch/0.1 (research project)` | HTTP User-Agent |
+| `EDGEWATCH_KEV_LAUNCH` | `2021-11-03` | Only CVEs published on/after this get labels |
+| `EDGEWATCH_BACKFILL_START` | `2021-11-01` | First publication date loaded from NVD |
+| `EDGEWATCH_PRIMARY_WINDOW` | `30` | Label window (days) the models train and grade on |
+| `EDGEWATCH_NEG_SAMPLE_RATE` | `0.09` | Share of non-core, unexploited CVEs in the modeling sample |
+| `EDGEWATCH_SNAPSHOT_GRACE_DAYS` | `1` | Snapshot = record as of publication + N days |
+| `EDGEWATCH_TRAIN_END` | `2024-12-31` | Last publication date in train |
+| `EDGEWATCH_VAL_END` | `2025-06-30` | Last publication date in validation |
+| `EDGEWATCH_TEST_END` | `2026-06-30` | Last publication date in test; later = live |
+
+The label windows themselves (30, 60, 90) are fixed in `Settings.label_windows`.
+
+---
+
+## 5. Data sources and the HTTP client
+
+### 5.1 Sources
+
+| Source | Module | Endpoint | Used for |
+|---|---|---|---|
+| NVD CVE API 2.0 | `sources/nvd.py` | `services.nvd.nist.gov/rest/json/cves/2.0` | All CVEs: description, CVSS, CWEs, CPE configurations, references |
+| NVD change history | `sources/nvd.py` | `services.nvd.nist.gov/rest/json/cvehistory/2.0` | Rebuilding each CVE as of day one |
+| CISA KEV | `sources/kev.py` | `cisa.gov/.../known_exploited_vulnerabilities.json`, falls back to the `cisagov/kev-data` GitHub mirror | Labels; landscape charts |
+| CVE List (cvelistV5) | `sources/cvelist.py` | `raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/<year>/<bucket>/<id>.json` | KEV CVEs outside the NVD backfill; CNA fallback for pre-history CVEs |
+| FIRST EPSS | `sources/epss.py` | `api.first.org/data/v1/epss?cve=...&date=...` | EPSS baseline, as scored 1–7 days after publication |
+
+**Parsing notes**
+
+- `nvd.parse_cve` picks CVSS in the order v3.1 > v3.0 > v4.0 > v2, and NVD's
+  own ("Primary") score over the CNA's within a version. It keeps vulnerable
+  CPE `(vendor, product)` pairs only, de-duplicated.
+- NVD's `cisaExploitAdd` and related fields are **never read**: they are the label.
+- `cvelist.parse_record` reads **only the CNA container**. The CISA ADP container
+  carries KEV and exploitation notes and would leak the label.
+- `cvelist.record_url` maps an ID to its bucket: `CVE-2024-3400` → `2024/3xxx/`,
+  `CVE-2021-44228` → `2021/44xxx/`.
+
+### 5.2 HTTP client (`http.py`)
+
+One `requests.Session` with the configured User-Agent, used by every source.
+
+- **Per-host spacing.** NVD: 0.7 s between requests with a key, 6.5 s without.
+  EPSS: 0.25 s. Others: none.
+- **Retries with backoff** (3 s, 6 s, 12 s … capped at 60 s; 6 attempts) on
+  network errors and on 403/429/5xx, which NVD uses for throttling.
+- **404 returns `None`.**
+- **Other 4xx raises `ClientError`** immediately: retrying a malformed request
+  can't succeed. EPSS uses this to split a rejected batch in half until the one
+  bad CVE is isolated, and stops with the API's own message if every single-CVE
+  request fails.
+
+---
+
+## 6. Storage
+
+SQLite at `data/edgewatch.db`, opened through `db.connect()`:
+
+- Writers use **WAL** journaling and `synchronous=NORMAL`.
+- The web app opens with `mode=ro` (read-only).
+- `connect()` is a context manager: commit on success, rollback on error.
+- List-valued columns are stored as JSON text (`db.j()` / `db.unj()`).
+
+### 6.1 Tables
+
+| Table | Key | Contents |
+|---|---|---|
+| `cves` | `cve_id` | One row per CVE **as it looks now**: `source` (`nvd` or `cvelist`), `published`, `vuln_status`, `cpe_pairs`, `cna_affected`, `description_current`, CVSS (`*_current` semantics), `cwe_ids`, `references_current`, and edge tags (`is_edge`, `edge_vendor`, `edge_category`, `edge_rule`, `edge_segment`). **Never fed to a model directly.** |
+| `cve_snapshots` | `cve_id` | **What the model may see:** `description`, `reference_urls`, `cvss_version`, `cvss_vector`, `cwe_ids` as of `as_of` (publication + grace), plus `snapshot_source` and `n_changes_used` |
+| `kev` | `cve_id` | KEV entries: `date_added`, vendor/product/name, `known_ransomware`, `cwes`, edge tags |
+| `epss_at_publication` | `cve_id` | EPSS `epss`, `percentile` on `score_date` (first date EPSS scored it, publication + 1..7 days), `model_version` |
+| `labels` | `cve_id` | `label_30/60/90` (1 / 0 / NULL), `days_to_kev`, `split`, `segment`, `in_sample`, `sample_weight` |
+| `model_runs` | `run_id` | Registry: `model`, `family`, `label_days`, `params`, `data` (coverage), `metrics` (JSON), `final` |
+| `predictions` | `(run_id, cve_id)` | Every score each run produced, per split. Append-only |
+| `pipeline_runs` | `run_id` | Each pipeline job: start/finish, `status` (running/ok/error), `records`, `message` |
+| `pipeline_state` | `key` | Small key-value state, below |
+
+`pipeline_state` keys:
+
+| Key | Set by | Meaning |
+|---|---|---|
+| `nvd_backfill_through` | backfill | Resume point for an interrupted backfill |
+| `nvd_last_mod` | backfill, update | Start of the next incremental update window |
+| `labels_version` | `build_labels` | Version of the label logic that built the current `labels` table |
+
+### 6.2 Migrations
+
+`db.init_db()` runs the `CREATE TABLE IF NOT EXISTS` schema, then applies
+`MIGRATIONS`: columns added after the first release, added with `ALTER TABLE`
+when missing. **Rule:** a migrated column's default must be the *safe* value.
+`labels.in_sample` defaults to 0, so a stale table can never silently put
+every CVE into the snapshot queue (that happened once; there's a regression
+test for it).
+
+### 6.3 Run tracking
+
+`db.track_run(job)` wraps a step: it inserts a `running` row, yields a dict
+the step fills with `records` and `message`, and marks the row `ok` or `error`
+(with the exception text). The System health page (Week 5) and
+`edgewatch status` read this table.
+
+---
+
+## 7. The pipeline
+
+Each step is a function in `pipeline.py` and a CLI command. All are idempotent.
+
+| Step | Command | What it does | Typical time |
+|---|---|---|---|
+| `step_kev` | `kev` | Fetch the KEV catalog, tag edge entries, upsert `kev` | seconds |
+| `step_nvd_backfill` | `backfill` | Load every CVE published since `BACKFILL_START`, in 120-day windows (NVD's maximum), 2,000 per page. Saves progress after each window | 20–40 min with a key |
+| `step_nvd_update` | `update` | Fetch CVEs modified since `nvd_last_mod` (15-minute overlap) | seconds–minutes |
+| `step_fill_kev_gaps` | `fill-gaps` | KEV CVEs not in `cves` (mostly pre-2021) from the CVE List | ~5 min first time |
+| `step_tag` | `tag` | Re-apply `edge_devices.toml` to all CVEs and KEV entries | ~20 s |
+| `step_labels` | `labels` | Rebuild `labels` (section 9) | ~1 min |
+| `step_snapshots` | `snapshots` | Day-one snapshots for the modeling sample (section 10.2), then `step_cna_fallback` | ~5 h first time; minutes daily |
+| `step_cna_fallback` | `cna-fallback` | Swap fallback snapshots for the CNA's record (section 10.3) | ~1 min |
+| `step_epss` | `epss` | EPSS for edge CVEs at publication + 1..7 days | ~10 min first time |
+| `daily` | `daily` | The scheduled job, below | minutes |
+
+**`daily` order:** `init_db` → `kev` → `update` (or `backfill` on first run) →
+`fill-gaps` → `labels` → `snapshots` (which runs `cna-fallback`) → `epss`.
+Labels run before snapshots because labels decide which CVEs are in the sample.
+
+**Guard:** `step_snapshots` calls `ensure_current_labels()` first. If labels
+exist but `labels_version` doesn't match `labels.LABELS_VERSION`, it re-tags
+and rebuilds the labels before choosing what to snapshot.
+
+**Write path:** steps call `store.upsert_cves` / `store.upsert_kev`, which tag
+records on the way in. An `nvd` record always wins over a `cvelist` gap-fill;
+a `cvelist` record never overwrites `nvd` data.
+
+---
+
+## 8. Edge-device tagging
+
+`edge_devices.toml` **is the project's scope**. `edge.py` turns it into compiled
+regexes (cached by `load_rules`).
+
+### 8.1 Rule format
+
+```toml
+[[vendor]]
+name = "Fortinet"                       # display name
+aliases = ["fortinet", "fortinetinc"]   # exact keys, punctuation removed
+names = ["fortinet", "fortios"]         # tokens that identify the vendor in free text
+segment = "core"                        # core (default) | soho
+exclude = ["forticlient"]               # product regexes that veto a match
+  [[vendor.product]]
+  category = "firewall_vpn"
+  patterns = ["fortios", "fortigate"]   # regexes anchored at a token start
+```
+
+Text is normalized before matching: lowercase, every run of non-alphanumerics
+becomes `_` (`"PAN-OS"` → `pan_os`). Vendor keys drop punctuation entirely
+(`"Palo Alto Networks"` → `paloaltonetworks`). Patterns match at a token
+boundary; add `(_|$)` for a token end.
+
+**Categories:** `firewall_vpn`, `remote_access`, `router`, `adc_gateway`,
+`email_gateway`, `edge_mgmt`.
+
+**Segments:** `core` (enterprise/SMB perimeter gear, the graded scope) and
+`soho` (consumer routers: Tenda, TOTOLINK, D-Link, NETGEAR, TP-Link, Linksys,
+Four-Faith). SOHO CVEs are reported in bulk but almost never exploited within
+30 days (0 of 2,801 in train), so they are tracked separately.
+
+### 8.2 Evidence order (`edge.classify`)
+
+1. **`cpe`:** NVD's vulnerable CPE `(vendor, product)` pairs
+2. **`cna_affected`:** the CNA's affected vendor/product list
+3. **`kev`:** KEV vendor/product, then KEV name + description text (KEV rows only)
+4. **`description`:** vendor name *and* a product pattern in the text, used only
+   when there are no structured products. This covers brand-new CVEs NVD hasn't
+   analyzed yet, which is exactly when the live system scores them.
+
+**CVEs are never tagged from KEV text** (`store.tag_cve` passes no KEV evidence).
+Deciding scope from the label would fill the edge set with positives.
+
+**Tagger recall** (shown on the dashboard): of edge KEV entries whose CVE came
+from NVD after KEV launch, the share the publication-time tagger also tags as
+edge. Currently about 97%.
+
+---
+
+## 9. Labels, splits, segments and sampling
+
+`labels.build_labels()` rebuilds the whole table in one SQL statement plus one update.
+
+### 9.1 Who gets a label
+
+- `cves.source = 'nvd'` only. CVE List gap-fills exist *because* a CVE is in
+  KEV; including them would add positives with no matching negatives.
+- Published on/after KEV launch (2021-11-03). The launch seeded KEV with old,
+  famous CVEs.
+- Published on or before today; not Rejected.
+
+### 9.2 Label values
+
+For each window N in (30, 60, 90):
+
+- **1** if KEV `date_added` − publication date ≤ N. This includes negative
+  values: KEV listed it before or on publication (zero-days).
+- **0** if more than N days have passed and it isn't in KEV within N.
+- **NULL** if the window hasn't closed yet. An unexploited CVE from last week is
+  unknown, not negative.
+
+### 9.3 Splits (by publication date, never random)
+
+| Split | Publication dates | Purpose |
+|---|---|---|
+| train | ≤ 2024-12-31 | Fitting (the encoder also carves a dev slice from its end) |
+| val | 2025-01-01 … 2025-06-30 | Comparing models; the selection rule |
+| test | 2025-07-01 … 2026-06-30 | Scored once, at the end (`--final`) |
+| live | after 2026-06-30 | Production scoring; labels resolve as windows close |
+
+### 9.4 Modeling sample and weights
+
+A day-one snapshot costs one NVD request, so not every CVE is modeled.
+
+- `in_sample = 1` for **every** core edge CVE, **every** exploited CVE (any
+  window), and a **stable 9%** of the rest.
+- The 9% is chosen by `sample_bucket(cve_id)`: the first 8 hex digits of
+  SHA-1(cve_id) / 2³². Re-runs and new data always pick the same CVEs.
+- `sample_weight = 1 / 0.09 ≈ 11.1` for the sampled rest, and 1 for everything
+  kept in full. Training and metrics use these weights to behave as if every
+  CVE were present.
+
+Current size: 24,499 CVEs (train 10,469; val 2,445; test 6,129; live 5,456).
+
+| Group (30-day label) | train pos / neg | val | test |
+|---|---|---|---|
+| Core edge (graded) | 56 / 1,633 | 14 / 284 | 25 / 560 |
+| Consumer routers | 0 / 2,801 | 0 / 597 | 1 / 1,310 |
+| All CVEs (training signal) | 278 / 96,859 | 71 / 23,570 | 133 / 60,217 |
+
+### 9.5 Versioning
+
+`LABELS_VERSION` (currently `"2"`) is stored in `pipeline_state` on every
+rebuild. **Bump it whenever label logic changes;** the snapshot step will then
+re-tag and rebuild automatically before relying on the sample.
+
+---
+
+## 10. Leakage controls
+
+Leakage is when a model sees information during training that wouldn't exist at
+prediction time. Here the danger is concrete: once a CVE is exploited, NVD adds
+exploit links, "Exploit" reference tags and KEV fields, and descriptions get
+edited. A model trained on today's records learns "has many references →
+exploited", which is useless on day one. Measured on this data, the tabular
+baseline scored 57% on leaky data and 21% on clean data.
+
+### 10.1 Summary
+
+| Risk | Control | Where |
+|---|---|---|
+| Label leaks into features | Labels only from the KEV feed; NVD `cisa*` fields never stored | `sources/nvd.py`, `labels.py` |
+| Scope chosen from the label | Edge tagging never uses KEV for CVEs | `store.tag_cve` |
+| Later edits to the record | Models read `cve_snapshots`, rebuilt as of publication + 1 day | `pipeline.step_snapshots` |
+| No history before Nov 2023 | CNA record from the CVE List replaces today's record | `pipeline.step_cna_fallback` |
+| CISA notes in CVE records | Only the CNA container is read; the ADP container is ignored | `sources/cvelist.py` |
+| Vendor history includes the CVE itself | KEV count strictly before the publication date | `modeling/data._add_vendor_history` |
+| Unfair EPSS comparison | EPSS as scored 1–7 days after publication, not today | `step_epss` |
+| Open windows treated as negatives | NULL until the window closes | `labels.py` |
+| Random splits mixing time | Splits by publication date | `labels.py` |
+| Tuning on the grading set | Epoch choice on a dev slice from train; test scored once | `encoder.py`, `runner.py` |
+
+### 10.2 Snapshot replay (`nvd.snapshot_from_history`)
+
+For each CVE in the sample, `fetch_history` downloads all NVD change events
+(paged, sorted oldest first). `snapshot_from_history(changes, as_of)` starts
+from an empty record and applies events created at or before `as_of`:
+
+| Change type | Effect |
+|---|---|
+| `Description` Added/Changed | description = new value |
+| `Reference` Added / Removed | URL appended / removed |
+| `CVSS V3.1`, `V3.0`, `V4.0`, `V2` | vector per version (from the new value); Removed drops it |
+| `CWE` Added/Changed/Removed | weakness set updated |
+
+The best available CVSS version is chosen at the end (3.1 > 3.0 > 4.0 > 2).
+It returns `None` if no event predates the cutoff.
+
+`step_snapshots` then:
+
+- **History request failed:** skip the CVE (`continue`) so the next run retries.
+  A network error never becomes a leaky row.
+- **History returned nothing usable:** store today's record, flagged
+  `current_fallback` (or `nvd_history_desc_current` when only the description is
+  missing). `step_cna_fallback` then upgrades these.
+- Processing order: exploited first, then core edge, then the sampled rest, so a
+  partial run still covers the important rows.
+
+### 10.3 CNA fallback
+
+NVD's change history only exists from about November 2023. For older CVEs,
+`step_cna_fallback` fetches the CVE List record (8 parallel workers, 200 per
+batch) and calls `cna_upgrade`:
+
+| Original `snapshot_source` | Replaced fields | New source |
+|---|---|---|
+| `current_fallback` | description, references; CVSS and CWE if the CNA provides them | `cna_record` |
+| `nvd_history_desc_current` | description only (the rest came from day-one history) | `nvd_history_cna_desc` |
+
+Exploit links, KEV notes and NVD's later references live in NVD and CISA data,
+not in the vendor's CNA container. The residual risk is a vendor editing its own
+record after publication. By default only modeling-sample rows are upgraded
+(`--all` for every row).
+
+### 10.4 Coverage reporting
+
+`modeling.data.coverage()` reports, per split: `snapshot_share`,
+`history_share` (true day-one), `cna_share`, `current_share` (still leak-prone)
+and `epss_share_core`. Every model run stores it; `edgewatch evaluate` warns
+when more than 10% of a split is `current_share`, and the dashboard shows a
+"provisional" banner. Current state: val/test/live 100% true history; train
+47% history and 53% CNA records.
+
+---
+
+## 11. Modeling
+
+### 11.1 The shared dataset (`modeling/data.py`)
+
+`load_frame(conn, window=30)` returns one row per `labels.in_sample = 1` CVE,
+joining labels, `cves`, `cve_snapshots` and `epss_at_publication`:
+
+- **Text fields come from the snapshot**, falling back to the current record only
+  when no snapshot exists (`snapshot_source = 'none'`).
+- `cvss_day1`: the base score recomputed from the day-one vector
+  (`modeling/cvss.py`, official v2 and v3.x formulas, including the v3.1 Roundup
+  rule). For v4-only vectors, falls back to the stored score.
+- `vendor_key`: normalized vendor (edge vendor, else first CPE vendor, else CNA vendor).
+- `vendor_prior_kev`, `vendor_prior_kev_365d`: the vendor's KEV entries strictly
+  before publication, found by binary search on sorted KEV dates.
+- `week`: Monday of the publication week, used by the bootstrap.
+- `label`: the primary-window label (1 / 0 / NaN).
+- Missing values are normalized: `NaN` → `None` for text columns, since pandas
+  stores gaps as floats.
+
+Every model receives this frame and must use **only** these columns. EPSS is
+present so the EPSS baseline can read it; other models must not.
+
+### 11.2 The model interface
+
+Every model, baseline or neural, implements:
+
+```python
+class Model:
+    name: str            # leaderboard name, e.g. "tabular", "encoder-lr1e5"
+    family: str          # "baseline" | "encoder" | "llm" | "stack"
+    probabilistic: bool  # scores are probabilities → calibration is graded
+    params: dict         # stored with the run
+
+    def fit(self, train_df) -> "Model": ...
+    def score(self, df) -> np.ndarray:  ...   # higher = more likely exploited; NaN = unscored
+
+    # optional
+    def top_features(self, df) -> list[dict]: ...   # stored as metrics["top_features"]
+    train_log: list[dict]                            # stored as metrics["train_log"]
+    def after_register(self, run_id: int): ...       # e.g. save weights
+```
+
+`runner.fit_and_register(model, df, info, final)` fits on train, scores val
+(and test if `final`), grades each split with `metrics.evaluate`, inserts a
+`model_runs` row and every score into `predictions`, then calls
+`after_register`.
+
+### 11.3 Baselines (`modeling/baselines.py`)
+
+| Model | Score | Notes |
+|---|---|---|
+| `cvss` | `cvss_day1` | "Patch the criticals first." Many ties (9.8), handled fairly by the metrics |
+| `epss` | EPSS at publication + 1..7 days | Slightly generous: up to a week more information than our models. Unscored CVEs rank last |
+| `tabular` | `HistGradientBoostingClassifier` probability | 300 iterations, learning rate 0.05, 15 leaves, min 40 per leaf, L2 1.0, no early stopping. **Fixed settings, not tuned on validation.** Trained on all CVEs with `sample_weight` |
+
+**Tabular features** (`modeling/features.py`, 85 columns): the CVSS score; 22
+one-hot CVSS metric values plus a missing flag; the 30 most common training
+CWEs plus a none flag; edge/core/soho flags; 6 device-class flags; log vendor
+KEV history (total, past year); reference count and an exploit-link flag; log
+description length; 16 description keyword flags. `FeatureBuilder.fit` learns
+the CWE vocabulary on train; `transform` reindexes any split to the same columns.
+
+### 11.4 The day-one text (`modeling/text.py`)
+
+Both text models read the same rendering, built by `build_text(row)`:
+
+```
+Vendor: Fortinet | Product: fortios | Device: firewall / VPN (enterprise edge)
+CVSS 3.1 9.8 critical: network attack, low complexity, no privileges, no user interaction, scope unchanged, impact confidentiality/integrity/availability high/high/high
+Weakness: CWE-787 out-of-bounds write
+Vendor exploitation history: 27 earlier KEV entries, 6 in the past year
+References: fortiguard.com
+Description: A heap-based buffer overflow in FortiOS SSL-VPN may allow a remote ...
+```
+
+- CVSS vectors are spelled out in words, and about 40 common CWEs get their names.
+- Reference URLs become de-duplicated domains (max 6).
+- **EPSS and the label never appear.**
+- The description goes last, so truncation cuts its tail, not the structured facts.
+
+`edgewatch show-text [CVE ...]` prints this for any CVEs.
+
+### 11.5 Track A: encoder with a classification head (`modeling/encoder.py`)
+
+**Architecture:** `AutoModelForSequenceClassification.from_pretrained(base, num_labels=1)`.
+For ModernBERT-base (~150M parameters, 22 layers, 768 hidden, 8,192-token
+context), the sequence is pooled at the `[CLS]` token, passed through ModernBERT's
+pretrained prediction head (dense → GELU → LayerNorm), then a **new** linear
+classifier (768 → 1) produces one logit. That classifier is the only randomly
+initialized part, hence the "newly initialized: classifier.weight/bias" warning
+at load. All weights are fine-tuned. `reference_compile=False` is
+passed for ModernBERT to avoid `torch.compile` on MPS.
+
+```mermaid
+flowchart LR
+    T[day-one text] --> TOK[tokenizer<br/>max_len 256] --> MB[ModernBERT-base<br/>fine-tuned] --> POOL["[CLS] pool +<br/>dense·GELU·norm"] --> H[new linear<br/>classifier → 1 logit] --> S[+ logit shift] --> P[sigmoid → probability]
+```
+
+**Training loop (`fit`)**
+
+1. **Device:** MPS if available, else CUDA, else CPU (`--device` overrides).
+2. **Rows:** labeled train rows; optional `--train-from` date filter; optional
+   `--limit` smoke mode (all positives plus sampled negatives).
+3. **Dev slice:** the last `dev_months` (3) of the remaining rows. Must contain
+   positives in both parts, or the run stops with a clear error.
+4. **Tokenize once** (truncation at `max_len`); pad per batch.
+5. **Sampling:** each step draws a batch with replacement. Probabilities are set
+   so about `pos_share` (20%) of draws are exploited CVEs, and within each class
+   rows are drawn in proportion to `sample_weight`. One "epoch" is as many draws
+   as there are fit rows.
+6. **Loss:** `BCEWithLogitsLoss`, unweighted (balance comes from sampling).
+7. **Optimizer:** AdamW (lr 3e-5, weight decay 0.01); linear warmup over the
+   first 10% of steps, then linear decay to 0; gradient clipping at 1.0.
+8. **After each epoch:** score the dev slice and compute average precision.
+   Keep a CPU copy of the best weights.
+9. **End:** restore the best epoch; record `best_epoch`, `logit_shift`, minutes.
+
+**Prior correction.** Training on 20%-positive batches inflates the model's
+probabilities. Because whole examples are resampled per class, only the prior
+changes, so the fix is one constant on the log-odds:
+
+```
+logit_shift = logit(true_rate) − logit(pos_share)
+true_rate   = Σ w(positives) / Σ w(all)        # ≈ 0.29% on current data
+```
+
+This gives a shift of about −4.45. Ranking is unchanged; probabilities become
+realistic.
+
+**Scoring:** length-sorted batches of 64, no gradients; returns `sigmoid(logit + shift)`.
+
+**Saving:** `after_register` writes `models/<name>-run<id>/`: weights
+(`save_pretrained`), tokenizer, and `edgewatch.json` with the parameters.
+
+**Dependencies:** `pip install -e ".[encoder]"` installs `torch>=2.3` and
+`transformers>=4.48,<5` (pinned below 5, which requires torch ≥ 2.6 and changes
+APIs). They are imported lazily, so the rest of the project works without them.
+
+**First results** (3 epochs, ~24 min on an M4 Pro, ~1.3 steps/s): best epoch 2
+by dev AP (0.145 → 0.233 → 0.218, with training loss falling to 0.007 by
+epoch 3, i.e. memorization); validation recall @10% 36% (15–60%), recall @20%
+64%, average precision 29%. That run's training data predated the CNA fallback;
+re-runs on clean data are in progress.
+
+### 11.6 Track B (planned): LLM with LoRA
+
+Qwen2.5-3B (7B if it helps) fine-tuned with LoRA in `mlx-lm`, reading the same
+text and answering "Yes"/"No"; score = probability of "Yes". Same interface,
+same registry, same grading.
+
+---
+
+## 12. Evaluation and model selection
+
+### 12.1 Graded population
+
+`metrics.evaluate(df_split, scores)` grades **core edge CVEs in one split whose
+label window has closed**. Unscored rows (NaN) rank last.
+
+### 12.2 Metrics
+
+| Metric | Definition |
+|---|---|
+| **Recall @ b%** (b = 5, 10, 20) | Rank the split's core edge CVEs; review the top b%; share of exploited CVEs caught. **Main metric: b = 10** |
+| Precision @ b% | Share of the reviewed CVEs that were exploited |
+| Average precision | Area under the precision-recall curve, all budgets at once |
+| Catch curve | Recall at 60 budgets from 1% to 100% |
+| Lead time | For exploited CVEs in the top 10%: KEV date − (publication + 1 day). Reported as caught, warned (> 0 days), zero-day (≤ 0) and median days of warning |
+| Calibration | Brier score and a 5-bin reliability table, for probabilistic models only, on scored rows |
+| 90% ranges | Bootstrap over **whole weeks** (500 resamples): recall @10% and average precision |
+
+**Ties are split fairly.** `_expected_hits` walks groups of equal scores; when the
+budget cuts through a group, the group contributes proportionally, as if
+picked at random. This matters for CVSS, where dozens of CVEs share 9.8.
+Average precision handles ties the same way.
+
+Why recall at a budget rather than "top 10 per week": core edge arrives at only
+5–7 CVEs a week, so a weekly top 10 would include nearly everything.
+
+### 12.3 Selection rule (fixed before training)
+
+1. Compare on **validation** only. **Primary:** recall @10% on core edge.
+2. Tie-break within 2 points: median days of warning, then average precision.
+3. The winner must beat EPSS at publication on the primary metric, or production
+   stays on the best baseline.
+4. Practical gate: score one day's new CVEs in under 10 minutes on the Mac.
+5. Then score **test once** (`--final`) for the report. The runner-up runs in
+   shadow mode in production.
+
+### 12.4 Current leaderboard (validation: 298 core edge CVEs, 14 exploited)
+
+| Model | Recall @10% | 90% range | Recall @20% | Avg precision |
+|---|---|---|---|---|
+| CVSS | 49% | 17–70% | 64% | 15% |
+| EPSS | 43% | 11–68% | 56% | 31% |
+| Encoder (first run) | 36% | 15–60% | 64% | 29% |
+| Tabular | 21% | 9–45% | 43% | 12% |
+
+With 14 positives, one CVE moves recall by about 7 points; all ranges overlap.
+
+---
+
+## 13. Backend (FastAPI)
+
+`edgewatch/web/app.py`. Run with `edgewatch serve` (uvicorn,
+`127.0.0.1:8000`; `--port`, `--reload`).
+
+- **Lifespan:** `init_db()` on startup, so a fresh install shows empty states
+  rather than errors.
+- **Database dependency:** `db()` yields a read-only connection per request.
+- **Responses:** Pydantic models for every endpoint, so `/docs` is a complete,
+  interactive API reference.
+- **Queries:** live in `queries.py` (landscape, dataset) and
+  `modeling/runner.leaderboard` (models). The app contains no SQL itself.
+
+### 13.1 JSON API
+
+| Endpoint | Parameters | Returns |
+|---|---|---|
+| `GET /api/health` | | DB path, KEV catalog version, last successful run per job |
+| `GET /api/landscape/summary` | `period` = all, 24m, 12m, 6m | KEV totals, edge share, ransomware-linked, median days to KEV |
+| `GET /api/trends/kev` | `group_by` = month, vendor, category; `period`; `edge_only`; `limit` | Monthly edge vs other counts, or counts by vendor/category |
+| `GET /api/trends/time-to-kev` | `period` | Edge vs other histogram of days from publication to KEV |
+| `GET /api/trends/time-to-kev/vendors` | `period`, `min_n` | Per-vendor median days, share ≤30 days, zero-day share |
+| `GET /api/kev/recent` | `edge_only`, `limit` | Latest KEV additions with days after publication and CVSS |
+| `GET /api/dataset/summary` | | Counts, tagger recall, snapshot/EPSS coverage, label table |
+| `GET /api/models/leaderboard` | `split` = val, test | Latest run per model name with full metrics |
+
+Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
+
+### 13.2 Pages
+
+| Route | Template | Script |
+|---|---|---|
+| `/` | redirects to `/landscape` | |
+| `/landscape` | `landscape.html` | `landscape.js` |
+| `/performance` | `performance.html` | `performance.js` |
+| `/brief`, `/health` | 404 with the week it arrives | |
+
+Pages are server-rendered shells (navigation, header with KEV sync status);
+the JavaScript fetches `/api/*` and draws charts and tables.
+
+---
+
+## 14. Frontend
+
+**Stack:** Jinja2 templates, one stylesheet, vanilla JavaScript, and
+**Chart.js 4.6** vendored at `static/vendor/chart.umd.min.js`. There is no build
+step and no CDN, so the dashboard works offline or air-gapped.
+
+**Layout (`base.html`):**
+- A 56 px icon rail for navigation; pages not yet built show dimmed with a tooltip.
+- A sticky top bar with breadcrumbs, KEV feed status (green dot plus catalog
+  version and last sync) and a UTC clock.
+- Content on a 12-column grid of panels (`span-12`, `span-8`, `span-7`, …).
+
+**Theme (`app.css`):** dark console style, defined as CSS variables on `:root`.
+
+| Token | Use |
+|---|---|
+| `--bg`, `--panel`, `--panel-head`, `--inset` | Surfaces, darkest to lightest |
+| `--line`, `--line-strong`, `--grid` | Hairline borders and gridlines |
+| `--text`, `--text-2`, `--text-3` | Primary, secondary and muted text |
+| `--edge` (blue) | Edge devices, always |
+| `--other` (gray) | Everything that isn't edge |
+| `--ransom` (orange) | Ransomware-linked only |
+| `--good`, `--warn`, `--crit` | Status only, always paired with text |
+
+Panels use uppercase 11 px headers, hairline borders and 3 px radii. Numbers
+use a monospace font. Below 1180 px panels stack; below 560 px the rail hides.
+
+**Charts:** one shared options builder per page (axes, gridlines, tooltip
+style). Bars are capped at 14–24 px with rounded data ends; lines are 2 px.
+Color follows the entity, never the rank: in `performance.js`, each model has
+a fixed color, and variants such as `encoder-lr1e5` inherit their family's color.
+
+**Threat landscape (`landscape.js`):** KPI strip with a 24-month sparkline;
+KEV additions per month; device classes; top vendors; publication-to-exploitation
+histogram; exploitation tempo by vendor; latest edge additions; training-data
+readiness. A period selector (All / 24M / 12M / 6M) reloads the filtered panels.
+
+**Model performance (`performance.js`):** KPI strip (leader, recall @10%, gap
+vs EPSS, graded set); leaderboard with 90% range bars; catch curve with a random
+baseline; warning-time bars (warned vs zero-day); calibration chart, zoomed to
+the populated range; tabular feature importance; selection-rule checklist; and a
+provisional banner when snapshot coverage is low. The validation/test toggle
+shows test only after a `--final` run.
+
+**Accessibility:** every chart has a table view ("Table" buttons) and an
+`aria-label`; color is never the only signal (labels, tags, icons).
+
+---
+
+## 15. Command line reference
+
+`edgewatch -h` lists everything; `edgewatch <command> -h` shows options.
+
+| Command | Key options | Purpose |
+|---|---|---|
+| `init` | | Create or migrate the database |
+| `kev` | | Fetch KEV |
+| `backfill` | `--since` | Load NVD since the backfill start (resumable) |
+| `update` | | Incremental NVD update |
+| `fill-gaps` | `--limit` | KEV CVEs missing from the database |
+| `tag` | | Re-apply edge rules |
+| `labels` | | Rebuild labels, splits and sample |
+| `snapshots` | `--limit`, `--all` | Day-one snapshots (+ CNA fallback) |
+| `cna-fallback` | `--limit`, `--all` | Upgrade fallback snapshots to CNA records |
+| `epss` | | EPSS at publication |
+| `status` | | Counts, checkpoint table, recent runs |
+| `evaluate` | `--models`, `--final` | Train and grade baselines |
+| `train-encoder` | `--name --base --epochs --lr --batch-size --max-len --pos-share --train-from --seed --device --limit --final` | Track A |
+| `show-text` | `CVE …` | Print model input text |
+| `daily` | | Scheduled job |
+| `serve` | `--host --port --reload` | Dashboard |
+
+`cli.main` parses arguments with `argparse` sub-parsers, initializes the
+database (except for `serve`), and dispatches with a `match` statement to
+`pipeline.step_*` or a helper. The `edgewatch` executable is created by
+`[project.scripts]` in `pyproject.toml`.
+
+---
+
+## 16. Testing
+
+```bash
+pytest -q          # 59 tests; encoder tests skip if torch/transformers are missing
+```
+
+| File | Covers |
+|---|---|
+| `test_pipeline.py` | Edge matching (positive and negative cases, description fallback, structured-over-text priority); NVD and CVE List parsing (no `cisa*` fields, ADP ignored, bucket URLs); snapshot replay excluding later changes; label rules (windows, zero-days, pending, pre-launch, gap-fills, rejected, splits); NVD-over-cvelist precedence; segments and stable sampling with weights; schema migration defaults; automatic label rebuild; CNA upgrade logic and scope; EPSS batch splitting |
+| `test_modeling.py` | CVSS v3.1/v2 scores against known vectors; NaN handling; recall at budget (perfect, random, fair ties); average precision; calibration; lead time; bootstrap; core-only and open-window filtering; unscored rows rank last; tabular baseline learns a planted signal |
+| `test_encoder.py` | Text rendering (no EPSS or label, missing values); **end-to-end training** with a tiny randomly initialized ModernBERT and a locally built tokenizer (no download): trains, scores in (0,1), learns a planted signal, saves; dev-slice positive check |
+| `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render |
+
+Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
+network or your real data.
+
+---
+
+## 17. Operations
+
+**First setup:** `bash scripts/first_run.sh`, or the step-by-step commands in
+the README. First-load times: backfill 20–40 min, snapshots ~5 h, the rest minutes.
+
+**Scheduling:** `deploy/com.edgewatch.daily.plist` runs `.venv/bin/edgewatch daily`
+at 07:15 via launchd; logs go to `data/daily.log`.
+
+**Disk:** the database is about 400 MB with 245k CVEs; each saved encoder is
+about 600 MB under `models/`.
+
+**Memory:** ModernBERT-base fine-tuning at batch 16 × 256 tokens uses a few GB
+of unified memory. Don't run the LLM track at the same time.
+
+**Health:**
+- `edgewatch status` shows counts, the checkpoint and recent runs.
+- The `pipeline_runs` table holds every job, with error text for failures.
+
+**macOS specifics:** see the README's Troubleshooting section (PATH and
+`.venv`, `PYTHONPATH` for hidden `.pth` files, Terminal folder permissions).
+
+---
+
+## 18. Extending the system
+
+**Add a model**
+1. Implement the interface in section 11.2: `name`, `family`, `probabilistic`,
+   `params`, `fit`, `score`.
+2. Train and register it with `runner.fit_and_register(model, *runner.load_dataset())`,
+   or add a CLI command like `train-encoder`.
+3. It appears on the leaderboard automatically. Optionally add a color in
+   `COLORS` and a label in `LABEL` in `performance.js`.
+4. Read only `load_frame` columns; never EPSS (unless it *is* the EPSS
+   baseline) and never `*_current` fields.
+
+**Add a dashboard page**
+1. Add a query function to `queries.py`.
+2. Add an endpoint with a Pydantic response model in `app.py`.
+3. Add a page route, a template extending `base.html` and a script in `static/`.
+4. Flip its `NAV` entry's week to `None` to enable the rail icon.
+5. Add an API test.
+
+**Add a data source:** add a module under `sources/` that uses `http.get_json`
+(add a per-host interval to `MIN_INTERVAL` if the API is rate-limited); add a
+`step_*` in `pipeline.py` wrapped in `track_run`; add a CLI command; add the
+step to `daily` if it should run daily.
+
+**Change label or sampling logic:** edit `labels.py`, **bump `LABELS_VERSION`**,
+and add a test. The snapshot step rebuilds stale labels automatically.
+
+**Add a column to an existing table:** add it to `SCHEMA` and to `MIGRATIONS`
+with a **safe default**, then add a migration test.
+
+**Change the edge definition:** edit `edge_devices.toml`, run `edgewatch tag`
+then `edgewatch labels`, and check tagger recall on the dashboard.
+
+---
+
+## 19. Known limitations and roadmap
+
+**Limitations**
+- **Small evaluation sets:** 14 exploited core edge CVEs in validation and 25 in
+  test. Differences under ~15 points are within noise; always read the ranges.
+- **Two text sources in training:** training mixes NVD day-one history (post-Nov
+  2023) and CNA records (pre-Nov 2023); validation is all history. The
+  `--train-from 2023-11-01` experiment measures whether the mismatch matters.
+- **KEV is a lower bound:** CVEs exploited but not (yet) listed count as
+  negatives, so some "false positives" may be true.
+- **The EPSS comparison is generous to EPSS** (up to 7 days' extra information).
+- **The encoder memorizes quickly:** training loss falls to ~0.01; dev-slice
+  epoch selection is the guard.
+- **CNA records can be edited by vendors** after publication; a small residual
+  leakage risk for pre-Nov 2023 training rows.
+
+**Roadmap**
+- **Week 3:** encoder experiments on clean data (learning rate, positive share,
+  `--train-from`); Track B, the LLM with LoRA in MLX.
+- **Week 4:** combinations (text score + tabular/CVSS/EPSS), selection on
+  validation, a single test-split scoring, explanations, error analysis.
+- **Week 5:** production scoring with `active_model` and `shadow_model`, the
+  Today's brief, CVE detail and System health pages, live outcome resolution,
+  and the write-up.
