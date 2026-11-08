@@ -78,9 +78,12 @@ def messages(row, rank_pct=None, graded_n=None) -> list[dict]:
 _EXPLOITED = re.compile(
     r"\b(?:is|are|has been|have been|being|was|were)\s+(?:actively\s+|already\s+)?exploited\b"
     r"|\bexploited in the wild\b|\bactive(?:ly)? exploitation\b"
-    r"|\b(?:added to|listed in|in) (?:the )?(?:CISA'?s? )?(?:KEV|Known Exploited Vulnerabilities)\b", re.I)
+    r"|\b(?:added to|listed in|in) (?:the )?(?:CISA'?s? )?(?:KEV|Known Exploited Vulnerabilities)\b"
+    # vendor history misread as this CVE's: "exploited it 17 times", "exploited 13 times"
+    r"|\bexploited (?:it |this (?:vulnerability|flaw|issue) )?\d+ times\b", re.I)
+_CVSS_VERSION = re.compile(r"\bCVSS\s*(?:v|version\s*)?[234]\.[01]\b", re.I)
 _CVSS = re.compile(r"CVSS(?:\s*v?\d(?:\.\d)?)?[^.\d]{0,30}?(\d{1,2}\.\d)\b", re.I)
-_KEV_COUNT = re.compile(r"\b(\d+)\s+(?:earlier |previous |prior |past )?(?:KEV|known[- ]exploited)", re.I)
+_KEV_COUNT = re.compile(r"\b(\d+)\s+(?:earlier |previous |prior |past )?(?:KEV|known[- ]exploit)", re.I)
 _CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
 _ACTOR = re.compile(r"\b(?:APT\s?\d+|\w+ (?:Typhoon|Panda|Bear|Spider|Kitten|Chollima|Blizzard|Sleet|Tempest)"
                     r"|Lazarus|Sandworm|Kimsuky|LockBit|Cl0p|Conti|Akira)\b")
@@ -96,7 +99,7 @@ def check(text: str, row) -> list[str]:
     if _EXPLOITED.search(text):
         flags.append("claims_exploited")
     cvss = get("cvss_day1")
-    for m in _CVSS.finditer(text):
+    for m in _CVSS.finditer(_CVSS_VERSION.sub("CVSS", text)):   # "CVSS 3.1" is a version, not a score
         if cvss is None or (isinstance(cvss, float) and np.isnan(cvss)) or abs(float(m.group(1)) - float(cvss)) > 0.05:
             flags.append("wrong_cvss")
             break

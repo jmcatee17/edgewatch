@@ -173,6 +173,12 @@ def test_explanation_checks():
     assert "other_cve" in check(ok + " See CVE-2024-3400.", row)
     assert "names_actor" in check(ok + " Volt Typhoon targets these.", row)
     assert "length" in check("Patch now.", row)
+    # found in the Week 4 spot-check: version numbers aren't scores; vendor history misread as this CVE's
+    assert check(ok.replace("a CVSS score of 9.8", "a 9.8 rating on the CVSS 3.1 scale"), row) == []
+    assert check(ok.replace("It has a CVSS score of 9.8", "It is rated CVSS 3.1 score: 9.8"), row) == []
+    assert "wrong_kev_count" in check(ok + " The vendor has 19 prior known exploits.", row)
+    assert "claims_exploited" in check(ok + " Attackers have already exploited it 17 times.", row)
+    assert "claims_exploited" in check(ok + " It has been exploited 13 times in earlier KEV entries.", row)
     assert clean("Here is a brief: The device is exposed. Patch it now. And then") == "The device is exposed. Patch it now."
 
 
