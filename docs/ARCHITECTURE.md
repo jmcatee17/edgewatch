@@ -846,6 +846,28 @@ cut-off final sentence.
 `review_sheet` exports a CSV for the human spot-check, with hindsight columns kept
 separate so the brief is judged on what was knowable on day one.
 
+### 12.8 Week 4 candidates (`baselines.TabularEPSS`, `baselines.SmallLogit`)
+
+Fixed in code before scoring, motivated by the error analysis (so the test split is
+the honest check of them):
+
+- **Publication context** (`data._add_siblings`): for each CVE, the number of other CVEs from
+  the same vendor published from 7 days before to 1 day after (`sib_vendor_n`), how many of
+  those are authentication bypasses (`sib_auth_bypass_n`), and whether the CVE itself is one
+  (`self_auth_bypass`: CWE-287/288/290/294/305/306/862/863/1390 or bypass wording). Everything
+  in the window is known at scoring time (publication + 1 day). Exploited core edge CVEs had
+  a median of 2 such siblings vs 15 for the rest: emergency advisories stand alone.
+- `tab-epss`: TabularBaseline's features + EPSS logit, missing flag and the context features
+  (gradient boosting handles a missing EPSS natively).
+- `lr-small`: standardized L2 logistic regression (C = 0.3) on 12 features; a missing EPSS is
+  filled with the training median plus a flag.
+- Both are family `tabular`/`logit`, so they compete as learned models under the paired rule.
+- Rolling result: lr-small 54.2% (paired vs EPSS +2.1, −11 to +17; 9 warned catches vs 3);
+  tab-epss 41.7%. Neither clears the bar; lr-small becomes the shadow.
+- Edge tagging was also checked for hindsight: it uses current CPEs (often added by NVD
+  later), but without them 94% of exploited and 87% of other core CVEs stay core, so it
+  doesn't favor positives.
+
 ---
 
 ## 13. Backend (FastAPI)
@@ -874,6 +896,9 @@ separate so the brief is judged on what was knowable on day one.
 | `GET /api/dataset/summary` | | Counts, tagger recall, snapshot/EPSS coverage, label table |
 | `GET /api/models/leaderboard` | `split` = val, test | Latest run per model name with full metrics and `vs_epss` (paired comparison) |
 | `GET /api/models/rolling` | | Rolling report, selection decision, frozen runs, one-time test result (each null until its command runs) |
+| `GET /api/brief` | `days` (1–180) | Live core CVEs ranked by the frozen active model, with shadow rank, EPSS, brief and KEV status |
+| `GET /api/live/scorecard` | | Live recall/AP per role on closed 30-day windows; flagged CVEs KEV has listed since |
+| `GET /api/health/detail` | | Latest run per job, freshness checks, live coverage, frozen-weight integrity |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -884,7 +909,8 @@ Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 | `/` | redirects to `/landscape` | |
 | `/landscape` | `landscape.html` | `landscape.js` |
 | `/performance` | `performance.html` | `performance.js` |
-| `/brief`, `/health` | 404 with the week it arrives | |
+| `/brief` (also `/`) | `brief.html` | `brief.js` |
+| `/health` | `health.html` | `health.js` |
 
 Pages are server-rendered shells (navigation, header with KEV sync status);
 the JavaScript fetches `/api/*` and draws charts and tables.
@@ -966,6 +992,7 @@ shows test only after a `--final` run.
 | `freeze` | `--active --shadow --force` | Record active/shadow runs + checksums |
 | `final` | | Score the test split once |
 | `explain` | `--model --split --budget --cves --llm --redo --show --review CSV` | Briefs with base Llama; spot-check sheet |
+| `live` | `score`, `explain`, `scorecard` | Week 5: frozen models on live CVEs |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1053,6 +1080,24 @@ with a **safe default**, then add a migration test.
 then `edgewatch labels`, and check tagger recall on the dashboard.
 
 ---
+
+## 20. Production (`production.py`, Week 5)
+
+`daily` ends with `step_score_live` and `step_explain_live` once something is frozen.
+
+- **score_live**: every frozen run (active, shadow, EPSS/CVSS references, and their members,
+  in run-id order so members come first) scores live core CVEs that have a day-one snapshot
+  and no stored live score. Scores are written once and never recomputed; ensembles are the
+  exception, re-ranked over the whole live population each run. EPSS-based models skip a CVE
+  without EPSS until it is 7 days old, then store it unscored.
+- **flagged_live**: a run's live scores from the trailing 180 days, ranked; top 10% = flagged.
+- **explain_live**: `explain.explain_run` on the active run's flagged live CVEs without a brief
+  (needs mlx-lm, so it's skipped off the Mac).
+- **scorecard**: `metrics.evaluate` per role on live CVEs whose 30-day window has closed, plus
+  flagged CVEs KEV has listed since (early hits on open windows).
+- **health**: latest run per job, freshness limits (KEV, NVD 2 days; EPSS 3; scoring 2),
+  failing jobs, snapshot coverage, and `frozen_integrity` (weight checksums, re-verified by
+  every `score_live`; a mismatch fails the job).
 
 ## 19. Known limitations and roadmap
 

@@ -189,6 +189,41 @@ edgewatch explain --model encoder-ens+epss --split val --review data/explanation
   `HINDSIGHT_` columns (what actually happened) for the error analysis.
 - After `freeze`, `--model` defaults to the active model.
 
+## Week 4 follow-up: pre-registered candidates
+
+The error analysis suggested two signals EPSS doesn't see: whether a CVE was published
+alone (exploited edge bugs usually come as out-of-band advisories, not in a vendor's
+bundle release) and whether it is itself an authentication bypass. Two candidates were
+fixed in code before being scored on any fold:
+
+```bash
+edgewatch rolling run --models tab-epss,lr-small   # CPU only, about a minute
+edgewatch evaluate --models tab-epss,lr-small      # production runs on the full train split
+edgewatch select
+edgewatch freeze
+```
+
+- `tab-epss`: the tabular model plus EPSS and those context features.
+- `lr-small`: a 12-feature regularized logistic regression.
+- Result: lr-small 54% recall @10% vs EPSS 52% (paired +2, −11 to +17). Not enough to
+  replace EPSS, but it becomes the shadow model, with 3x as many catches that come with warning.
+
+## Week 5: production
+
+After a model is frozen, the daily job also scores new live CVEs and writes briefs:
+
+```bash
+edgewatch live score       # active, shadow, EPSS and CVSS on unscored live core CVEs (once each)
+edgewatch live explain     # briefs for the active model's newly flagged CVEs (Mac, MLX)
+edgewatch live scorecard   # live accuracy once 30-day windows close
+edgewatch serve            # / opens Today's brief; System health is the last icon
+```
+
+- Each live CVE is scored once, from day-one facts. EPSS-based models wait up to 7 days for
+  EPSS's first score, as in the evaluation.
+- "Flagged" means in the top 10% of what the model scored in the trailing 180 days.
+- The daily job checks the frozen weights' checksums and fails loudly if they changed.
+
 ## Schedule the daily job
 
 Edit the two paths in `deploy/com.edgewatch.daily.plist`, then:
