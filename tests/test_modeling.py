@@ -135,3 +135,12 @@ def test_cvss_handles_missing_values_from_pandas():
     assert base_score("AV:N/AC:L/Au:N/C:C/I:C/A:C", None) == 10.0
     from edgewatch.modeling.cvss import parse_vector
     assert parse_vector(nan) == {}
+
+
+def test_metrics_rank_nan_scores_last_instead_of_hanging():
+    from edgewatch.modeling.metrics import average_precision, recall_at_budget
+    s = np.array([np.nan, 0.9, np.nan, 0.1])
+    y = np.array([0.0, 1.0, 1.0, 0.0])
+    # ranked 0.9 (hit), 0.1, then the two NaNs as one tied group holding the other hit
+    assert average_precision(s, y) == pytest.approx(0.5 * 1.0 + 0.5 * 2 / 4)
+    assert recall_at_budget(s, y, 0.25)[0] == 0.5

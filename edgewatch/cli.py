@@ -128,7 +128,7 @@ def _train_llm(args) -> None:
     model = LLMModel(name=args.name, base=args.base, iters=args.iters, batch_size=args.batch_size, lr=args.lr,
                      rank=args.rank, num_layers=args.num_layers, max_seq_len=args.max_seq_len,
                      pos_share=args.pos_share, checkpoints=args.checkpoints, train_from=args.train_from,
-                     seed=args.seed, limit=args.limit, grad_checkpoint=args.grad_checkpoint)
+                     seed=args.seed, limit=args.limit, grad_checkpoint=args.grad_checkpoint, reuse=args.reuse)
     r = fit_and_register(model, df, info, final=args.final)
     _print_result(r, f"best checkpoint: iter {model.params['best_iter']} of {args.iters} "
                      f"(chosen on the dev slice), {model.params['minutes']} min")
@@ -151,6 +151,161 @@ def _show_text(cve_ids: list[str]) -> None:
     rows = df[df.cve_id.isin(cve_ids)] if cve_ids else df[(df.segment == "core") & (df.label == 1)].tail(3)
     for r in rows.to_dict("records"):
         print(f"=== {r['cve_id']}  (label: {r['label']})\n{build_text(r)}\n")
+
+
+def _pct(x, signed=False) -> str:
+    if x is None:
+        return "   -  "
+    return f"{x * 100:+5.1f}" if signed else f"{x * 100:5.1f}%"
+
+
+def _rolling(args) -> None:
+    from .modeling import rolling
+    if args.action == "run":
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        if "encoder" in models:
+            try:
+                import torch, transformers  # noqa: F401
+            except ImportError:
+                raise SystemExit('missing libraries: run  pip install -e ".[encoder]"')
+        seeds = [int(x) for x in args.seeds.split(",")]
+        folds = args.folds.split(",") if args.folds else None
+        report = rolling.run_rolling(models, seeds, folds, redo=args.redo)
+    else:
+        with connect(readonly=True) as conn:
+            report = rolling.stored_report(conn)
+        report = report or rolling.build_report()
+    _print_rolling(report)
+
+
+def _print_rolling(report: dict) -> None:
+    if not report.get("folds"):
+        print("no rolling results yet: run  edgewatch rolling run")
+        return
+    folds = report["folds"]
+    print(f"\nROLLING EVALUATION: core edge, exploited within {report['window']} days")
+    print(f"  {'fold':<8} {'graded':>7} {'exploited':>10} {'trained before':>15} {'NVD day-one':>12} {'EPSS':>6}")
+    for f in folds:
+        d1 = "-" if f["day_one_share"] is None else f"{f['day_one_share'] * 100:.0f}%"
+        ep = "-" if f["epss_share"] is None else f"{f['epss_share'] * 100:.0f}%"
+        print(f"  {f['name']:<8} {f['n']:>7,} {f['positives']:>10} {f['train_before']:>15} {d1:>12} {ep:>6}")
+    tot_p = sum(f["positives"] for f in folds)
+    print(f"  {'pooled':<8} {sum(f['n'] for f in folds):>7,} {tot_p:>10}   (validation alone: 14)")
+    if report.get("seeds"):
+        print(f"  encoder seeds: {', '.join(report['seeds'])}")
+    names = sorted(report["models"], key=lambda n: -((report["models"][n]["pooled"] or {}).get("recall_at_10pct") or 0))
+    head = "".join(f"{f['name']:>8}" for f in folds)
+    print(f"\n  {'model':<22} {'recall@10%':>10} {'90% range':>11} {'avg prec':>9} {'vs EPSS (paired)':>24} {'folds>EPSS':>11}  recall@10% by fold")
+    print(f"  {'':<22} {'':>10} {'':>11} {'':>9} {'':>24} {'':>11}  {head}")
+    for n in names:
+        m = report["models"][n]
+        p = m["pooled"] or {}
+        ci = (p.get("ci") or {}).get("recall_at_10pct")
+        rng = f"{ci[0] * 100:3.0f}-{ci[1] * 100:3.0f}%" if ci else "-"
+        vs = m.get("vs_epss")
+        vtxt = (f"{vs['diff'] * 100:+5.1f} ({vs['range'][0] * 100:+.0f} to {vs['range'][1] * 100:+.0f})"
+                + (" *" if vs["range"][0] > 0 else "  ")) if vs else "reference"
+        fb = "-" if m["folds_beating_epss"] is None else f"{m['folds_beating_epss']}/{len(folds)}"
+        byf = "".join(f"{_pct(m['by_fold'][f['name']]['recall_at_10pct']):>8}" for f in folds)
+        print(f"  {n:<22} {_pct(p.get('recall_at_10pct')):>10} {rng:>11} {_pct(p.get('avg_precision')):>9} {vtxt:>24} {fb:>11}  {byf}")
+    print("\n  * = 90% range of the paired difference vs EPSS is above zero (the selection rule's bar).")
+    if report.get("day_one_folds") and len(report["day_one_folds"]) < len(folds):
+        print(f"  Day-one-only folds ({', '.join(report['day_one_folds'])}):")
+        for n in names[:6]:
+            p = report["models"][n].get("pooled_day_one") or {}
+            vs = report["models"][n].get("vs_epss_day_one")
+            print(f"    {n:<22} recall@10% {_pct(p.get('recall_at_10pct'))}  avg prec {_pct(p.get('avg_precision'))}"
+                  + (f"  vs EPSS {vs['diff'] * 100:+.1f}" if vs else ""))
+    print("\nNext: edgewatch select")
+
+
+def _select() -> None:
+    from .modeling.selection import select
+    d = select()
+    print("\nSELECTION (rule: paired check vs EPSS, on the rolling evaluation)")
+    print(f"  {'model':<22} {'recall@10%':>10} {'avg prec':>9} {'median warn':>12} {'vs EPSS':>8} {'paired bar':>11} {'200 CVEs':>9}")
+    for r in d["table"]:
+        vs = r["vs_epss"]
+        bar = "-" if not vs else ("passes" if r["beats_epss_paired"] else "fails")
+        t = "-" if r["daily_seconds"] is None else f"{r['daily_seconds']:.0f} s"
+        w = "-" if r["warning"] is None else f"{r['warning']:.0f} days"
+        print(f"  {r['model']:<22} {_pct(r['recall']):>10} {_pct(r['ap']):>9} {w:>12} "
+              f"{_pct(vs['diff'], True) if vs else 'ref':>8} {bar:>11} {t:>9}")
+    print(f"\n  ACTIVE  {d['active']}\n  SHADOW  {d['shadow']}")
+    for r in d["reasons"]:
+        print(f"  - {r}")
+    print("\nNext: edgewatch freeze   (records these runs and their weight checksums)")
+
+
+def _freeze(args) -> None:
+    from .modeling.selection import freeze
+    f = freeze(args.active, args.shadow, force=args.force)
+    for role in ("active", "shadow"):
+        x = f.get(role)
+        if not x:
+            continue
+        print(f"{role.upper():<7} {x['model']} (run #{x['run_id']})" + ("" if x["model"] == x["rolling_name"]
+                                                                      else f"  [rolling name: {x['rolling_name']}]"))
+        for leaf in x["leaves"]:
+            print(f"          #{leaf['run_id']:<4} {leaf['model']:<22} {leaf.get('sha256', '')[:16]}")
+    if f["overridden"]:
+        print("NOTE: this overrides the selection rule's choice; the write-up should say why.")
+    print("\nFrozen. Next, once: edgewatch final   (scores the test split)")
+
+
+def _final() -> None:
+    from .modeling.selection import final
+    with connect(readonly=True) as conn:
+        from .db import get_state
+        already = get_state(conn, "final_scored")
+    if not already:
+        print("FINAL: scoring the test split once for the frozen models, EPSS and CVSS.\n")
+    out = final()
+    if already:
+        print(f"The test split was already scored on {out['scored_at']}; showing the stored result.\n")
+    first = next(iter(out["rows"].values()))
+    print(f"TEST: core edge, {first['n']:,} CVEs, {first['positives']} exploited within {settings.primary_window} days")
+    print(f"  {'role':<7} {'model':<22} {'recall@10%':>10} {'90% range':>11} {'recall@20%':>10} {'avg prec':>9} {'vs EPSS (paired)':>22}")
+    for role, r in out["rows"].items():
+        ci = r["ci"]
+        rng = f"{ci[0] * 100:3.0f}-{ci[1] * 100:3.0f}%" if ci else "-"
+        vs = r["vs_epss"]
+        vt = f"{vs['diff'] * 100:+5.1f} ({vs['range'][0] * 100:+.0f} to {vs['range'][1] * 100:+.0f})" if vs else "-"
+        print(f"  {role:<7} {r['model']:<22} {_pct(r['recall_at_10pct']):>10} {rng:>11} {_pct(r['recall_at_20pct']):>10} "
+              f"{_pct(r['avg_precision']):>9} {vt:>22}")
+
+
+def _explain(args) -> None:
+    from .modeling import explain
+    from .modeling.ensemble import resolve_members
+    with connect(readonly=True) as conn:
+        if args.model:
+            run_id = next(iter(resolve_members(conn, [args.model]).values()))
+        else:
+            from .db import get_state
+            import json
+            frozen = json.loads(get_state(conn, "frozen") or "null")
+            if not frozen:
+                raise SystemExit("pass --model NAME (or freeze a model first)")
+            run_id = frozen["active"]["run_id"]
+    if args.review:
+        s = explain.review_sheet(run_id, args.split, args.review)
+        print(f"wrote {args.review}: {s['rows']} briefs, {s['flagged_rows']} with automatic flags {s['flag_counts']}")
+        print("Fill the REVIEW_ columns. Judge each brief on the day-one facts first; the HINDSIGHT columns are for the error analysis.")
+        return
+    try:
+        import mlx_lm  # noqa: F401
+    except ImportError:
+        raise SystemExit('missing library: run  pip install -e ".[llm]"')
+    out = explain.explain_run(run_id, args.split, args.budget, args.cves or None,
+                              explain.Explainer(args.llm), redo=args.redo)
+    for r in out[: args.show]:
+        print(f"\n{r['cve_id']}" + (f"   [flags: {', '.join(r['flags'])}]" if r["flags"] else ""))
+        print(f"  {r['text']}")
+    n_flag = sum(bool(r["flags"]) for r in out)
+    print(f"\n{len(out)} briefs written for run #{run_id} ({args.split}); {n_flag} with automatic flags.")
+    print(f"Spot-check sheet:  edgewatch explain --model {args.model or '<frozen>'} --split {args.split} "
+          f"--review data/explanations_review.csv")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -205,6 +360,9 @@ def main(argv: list[str] | None = None) -> None:
     tl.add_argument("--seed", type=int, default=0)
     tl.add_argument("--limit", type=int, help="smoke test: all positives + this many rows in total")
     tl.add_argument("--grad-checkpoint", action="store_true", help="less memory, slower")
+    tl.add_argument("--reuse", metavar="WORK_DIR",
+                    help="skip training: pick the best checkpoint from an earlier run's models/<name>-<time>/ folder "
+                         "(pass the same options as that run)")
     tl.add_argument("--final", action="store_true", help="ALSO score the test split (once, at the end)")
     en = sub.add_parser("ensemble", help="combine trained models' stored scores (no training)")
     en.add_argument("--name", required=True, help="leaderboard name, e.g. encoder-ens")
@@ -213,6 +371,27 @@ def main(argv: list[str] | None = None) -> None:
     en.add_argument("--method", default="rank", choices=["rank", "mean"],
                     help="rank: average percentile ranks (default); mean: average probabilities")
     en.add_argument("--final", action="store_true", help="ALSO score the test split (members need test scores)")
+    ro = sub.add_parser("rolling", help="Week 4: walk-forward evaluation over earlier half-years (more exploited CVEs)")
+    ro.add_argument("action", choices=["run", "report"], help="run: train/score missing folds (resumable); report: reprint")
+    ro.add_argument("--models", default="cvss,epss,tabular,encoder", help="comma-separated: cvss,epss,tabular,encoder")
+    ro.add_argument("--seeds", default="0,1", help="encoder seeds per fold (each ~15-25 min on the Mac)")
+    ro.add_argument("--folds", help="only these folds, e.g. 2024H1,2024H2")
+    ro.add_argument("--redo", action="store_true", help="re-run pairs that are already stored")
+    sub.add_parser("select", help="apply the selection rule to the rolling evaluation")
+    fz = sub.add_parser("freeze", help="record the selected active and shadow model runs (with weight checksums)")
+    fz.add_argument("--active", help="override the selection (say why in the write-up)")
+    fz.add_argument("--shadow", help="override the shadow model")
+    fz.add_argument("--force", action="store_true", help="allow re-freezing after the test split was scored")
+    sub.add_parser("final", help="score the TEST split once for the frozen models, EPSS and CVSS")
+    ex = sub.add_parser("explain", help="write 3-4 sentence briefs for a model's flagged CVEs with base Llama")
+    ex.add_argument("--model", help="model name (latest run) or run id; default: the frozen active model")
+    ex.add_argument("--split", default="val", choices=["val", "test", "live"])
+    ex.add_argument("--budget", type=float, default=0.10, help="explain the top share of the ranking (default 10%%)")
+    ex.add_argument("--cves", nargs="*", help="explain these CVE ids instead")
+    ex.add_argument("--llm", default="mlx-community/Llama-3.2-3B-Instruct-4bit")
+    ex.add_argument("--redo", action="store_true", help="rewrite briefs that already exist")
+    ex.add_argument("--show", type=int, default=5, help="print this many briefs")
+    ex.add_argument("--review", metavar="CSV", help="instead: export stored briefs as a spot-check sheet")
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
@@ -257,6 +436,16 @@ def main(argv: list[str] | None = None) -> None:
             _train_encoder(args)
         case "train-llm":
             _train_llm(args)
+        case "rolling":
+            _rolling(args)
+        case "select":
+            _select()
+        case "freeze":
+            _freeze(args)
+        case "final":
+            _final()
+        case "explain":
+            _explain(args)
         case "ensemble":
             _ensemble(args)
         case "show-text":

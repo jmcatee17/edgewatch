@@ -93,6 +93,10 @@ def test_encoder_trains_scores_and_saves(tmp_path):
     assert s[df.label.to_numpy() == 1].mean() > s[df.label.to_numpy() == 0].mean()
     m.after_register(99)
     assert (tmp_path / "encoder-run99" / "edgewatch.json").exists()
+    # a saved run loads back and scores the same (used by `edgewatch final`)
+    again = EncoderModel.load(tmp_path / "encoder-run99", device="cpu")
+    assert again.name == "encoder" and again.logit_shift == m.logit_shift
+    np.testing.assert_allclose(again.score(df), s, rtol=1e-4, atol=1e-6)
 
 
 @needs_torch

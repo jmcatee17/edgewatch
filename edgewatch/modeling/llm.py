@@ -81,7 +81,8 @@ class LLMModel:
                  num_layers: int = 16, max_seq_len: int = 768, pos_share: float = 0.2,
                  dev_months: int = 3, checkpoints: int = 3, dev_negatives: int = 400,
                  train_from: str | None = None, seed: int = 0, limit: int | None = None,
-                 grad_checkpoint: bool = False, score_batch: int = 8, out_dir: Path | None = None):
+                 grad_checkpoint: bool = False, score_batch: int = 8, out_dir: Path | None = None,
+                 reuse: str | Path | None = None):
         self.name = name
         self.params = {"base": base, "iters": iters, "batch_size": batch_size, "lr": lr, "rank": rank,
                        "scale": scale, "dropout": dropout, "num_layers": num_layers, "max_seq_len": max_seq_len,
@@ -98,6 +99,7 @@ class LLMModel:
         self.train_log: list[dict] = []
         self.logit_shift = 0.0
         self._loaded = None          # (model, tokenizer, yes_id, no_id) for the active adapter
+        self.reuse = Path(reuse) if reuse else None   # earlier work folder: skip training, re-pick checkpoint
 
     # ------------------------------------------------------------------ data files
 
@@ -168,12 +170,20 @@ class LLMModel:
                  self.base, len(fit_df), int(y.sum()), len(dev_df), int(dev_df.label.sum()),
                  self.iters, self.batch_size)
 
-        self.work_dir = self.out_dir / f"{self.name}-{time.strftime('%Y%m%d-%H%M%S')}"
-        data_dir, adapter_dir = self.work_dir / "data", self.work_dir / "adapters"
-        self._write_data(fit_df, dev_df, data_dir)
-        config_path = self.work_dir / "lora_config.json"   # JSON is valid YAML, which mlx-lm reads
-        config_path.write_text(json.dumps(self._config(data_dir, adapter_dir), indent=2))
-        self._train_subprocess(config_path)
+        if self.reuse:
+            # Same seed and data -> same fit/dev split and prior shift as the original run.
+            self.work_dir = self.reuse
+            adapter_dir = self.work_dir / "adapters"
+            if not adapter_dir.is_dir():
+                raise RuntimeError(f"no adapters/ folder in {self.work_dir}")
+            log.info("reusing checkpoints in %s (no training)", adapter_dir)
+        else:
+            self.work_dir = self.out_dir / f"{self.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+            data_dir, adapter_dir = self.work_dir / "data", self.work_dir / "adapters"
+            self._write_data(fit_df, dev_df, data_dir)
+            config_path = self.work_dir / "lora_config.json"   # JSON is valid YAML, which mlx-lm reads
+            config_path.write_text(json.dumps(self._config(data_dir, adapter_dir), indent=2))
+            self._train_subprocess(config_path)
 
         # Checkpoint choice on the dev slice: all exploited dev CVEs + sampled others.
         rng = np.random.default_rng(self.seed)
@@ -185,17 +195,25 @@ class LLMModel:
         for ck in ckpts:
             it = int(ck.name.split("_")[0]) if ck.name[0].isdigit() else self.iters
             self._use_adapter(adapter_dir, ck)
-            ap = average_precision(self._log_odds(dev_eval), dev_eval["label"].to_numpy(float)) or 0.0
+            odds = self._log_odds(dev_eval)
+            if not np.isfinite(odds).all():
+                # Training blew up (loss went to NaN) before this checkpoint: unusable.
+                log.warning("checkpoint iter %d: scores are NaN (training diverged) - skipped", it)
+                self.train_log.append({"iter": it, "dev_avg_precision": None, "diverged": True})
+                continue
+            ap = average_precision(odds, dev_eval["label"].to_numpy(float)) or 0.0
             self.train_log.append({"iter": it, "dev_avg_precision": ap})
             log.info("checkpoint iter %d: dev average precision %.3f", it, ap)
             if ap > best[0]:
                 best = (ap, ck)
+        if best[1] is None:
+            raise RuntimeError("every checkpoint diverged (NaN); retry with a lower --lr")
         self.best_dir = self.work_dir / "best"
         self.best_dir.mkdir(exist_ok=True)
         shutil.copy(adapter_dir / "adapter_config.json", self.best_dir / "adapter_config.json")
         shutil.copy(best[1], self.best_dir / "adapters.safetensors")
         self._use_adapter(self.best_dir, self.best_dir / "adapters.safetensors")
-        self.params["best_iter"] = max(self.train_log, key=lambda e: e["dev_avg_precision"])["iter"]
+        self.params["best_iter"] = int(best[1].name.split("_")[0]) if best[1].name[0].isdigit() else self.iters
         self.params["logit_shift"] = self.logit_shift
         self.params["minutes"] = round((time.time() - t0) / 60, 1)
         return self
@@ -232,8 +250,10 @@ class LLMModel:
             # Right padding is safe: causal attention never looks at later positions.
             batch = mx.array([prompts[j] + [0] * (max(lens) - len(prompts[j])) for j in idx])
             logits = model(batch)
-            last = logits[mx.arange(len(idx)), mx.array(lens) - 1]
-            diff = (last[:, yes] - last[:, no]).astype(mx.float32)
+            last = logits[mx.arange(len(idx)), mx.array(lens) - 1].astype(mx.float32)
+            # Subtract in float32: in bfloat16 the Yes-No gap rounds to a handful of
+            # values, which turns small differences between CVEs into ties.
+            diff = last[:, yes] - last[:, no]
             out[idx] = np.array(diff)
         return out
 

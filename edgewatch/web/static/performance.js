@@ -202,10 +202,80 @@
     ].join(""));
   }
 
+  // ---------------------------------------------------------------- rolling evaluation + decision
+  async function loadRolling() {
+    const v = await fetch("/api/models/rolling").then((r) => r.json());
+    const rep = v.report;
+    if (!rep || !rep.folds || !rep.folds.length) {
+      set("t-roll", `<div class="notice" style="padding:12px 14px">Not run yet. <code>edgewatch rolling run</code> trains and grades every model on four half-years (2023H2 – 2025H1) for about three times the exploited CVEs validation has.</div>`);
+      return v;
+    }
+    const folds = rep.folds;
+    const tot = folds.reduce((a, f) => a + f.positives, 0), n = folds.reduce((a, f) => a + f.n, 0);
+    set("roll-hint", `${folds.length} folds · ${tot} exploited of ${n.toLocaleString()} core edge CVEs · ranked within each half-year`);
+    const names = Object.keys(rep.models).sort((a, b) =>
+      ((rep.models[b].pooled || {}).recall_at_10pct || 0) - ((rep.models[a].pooled || {}).recall_at_10pct || 0));
+    const sel = v.selection || {};
+    const role = (m) => m === sel.active ? '<span class="tag" style="color:var(--good);border-color:var(--good)">active</span>'
+                      : m === sel.shadow ? '<span class="tag">shadow</span>' : "";
+    const famOf = (m) => rep.models[m].family === "baseline" ? m : rep.models[m].family;
+    const head = ["Model", "Recall @10%", "90% range", "vs EPSS (paired)", "Avg precision", "Median warning", "Folds > EPSS",
+                  ...folds.map((f) => {
+                    const low = f.day_one_share != null && f.day_one_share < 0.8;
+                    return `<span title="${f.start} to ${f.end} · ${f.n} graded · ${f.positives} exploited · ${f.day_one_share == null ? "?" : Math.round(f.day_one_share * 100)}% NVD day-one text">${f.name}${low ? "†" : ""}</span>` +
+                           `<br><span style="color:var(--text-3);font-weight:400">${f.positives} expl</span>`;
+                  })];
+    const numFrom = 1;
+    const rows = names.map((m) => {
+      const r = rep.models[m], p = r.pooled || {}, vs = r.vs_epss, l = p.lead || {};
+      const vsTxt = m === "epss" ? '<span style="color:var(--text-3)">reference</span>' : !vs ? "–" :
+        `<span class="vs ${vs.range[0] > 0 ? "ok" : vs.range[1] < 0 ? "no" : ""}">${vs.diff >= 0 ? "+" : ""}${Math.round(vs.diff * 100)} pts</span> <span style="color:var(--text-3)">(${Math.round(vs.range[0] * 100)} to ${Math.round(vs.range[1] * 100)})</span>`;
+      return [
+        `<span style="white-space:nowrap"><span class="dot-key" style="background:${COLORS[famOf(m)] || "#8f8e86"}"></span><span class="strong">${esc(m)}</span> ${role(m)}</span>`,
+        `<span class="strong">${pct(p.recall_at_10pct)}</span>`, ciBar(p), vsTxt, pct(p.avg_precision),
+        l.median_days_warning == null ? "–" : `${Math.round(l.median_days_warning)}d`,
+        r.folds_beating_epss == null ? "–" : `${r.folds_beating_epss} / ${folds.length}`,
+        ...folds.map((f) => pct((r.by_fold[f.name] || {}).recall_at_10pct, 0)),
+      ];
+    });
+    set("t-roll", `<table><thead><tr>${head.map((h, i) => `<th class="${i >= numFrom ? "num" : ""}">${h}</th>`).join("")}</tr></thead><tbody>` +
+      rows.map((r) => "<tr>" + r.map((x, i) => `<td class="${i >= numFrom ? "num" : ""}">${x}</td>`).join("") + "</tr>").join("") + "</tbody></table>" +
+      `<div class="notice" style="padding:8px 14px;color:var(--text-3)">Encoder seeds per fold: ${esc((rep.seeds || []).join(", ") || "none")}. ` +
+      `† under 80% NVD day-one text: those CVEs are read from vendor (CNA) records, since NVD history starts about Nov 2023. ` +
+      `Folds with true day-one text: ${esc((rep.day_one_folds || []).join(", "))}. Hover a fold for details.</div>`);
+    return v;
+  }
+
+  function renderDecision(v) {
+    const sel = v.selection, fz = v.frozen, fin = v.final;
+    if (!sel) return false;
+    const check = (ok, text) => `<div class="rule-row"><span class="rule-mark ${ok === null ? "" : ok ? "ok" : "no"}">${ok === null ? "○" : ok ? "✓" : "✕"}</span>${text}</div>`;
+    const rowsHtml = [
+      check(null, `Primary: recall at a 10% review budget, pooled over the rolling folds. Tie-break within 2 points: median warning, then average precision.`),
+      check(null, `Decision (${esc(sel.created_at.slice(0, 10))}): <b>${esc(sel.active)}</b> active, <b>${esc(sel.shadow || "none")}</b> in shadow.`),
+      ...sel.reasons.map((r) => check(null, esc(r))),
+      check(fz ? true : null, fz ? `Frozen ${esc(fz.frozen_at.slice(0, 10))}: active run #${fz.active.run_id} (${esc(fz.active.model)})` +
+                                  (fz.shadow ? `, shadow run #${fz.shadow.run_id} (${esc(fz.shadow.model)})` : "") +
+                                  (fz.overridden ? " · overrides the rule's choice" : "")
+                               : "Not frozen yet: <code>edgewatch freeze</code>"),
+      check(fin ? true : null, fin ? `Test split scored once on ${esc(fin.scored_at.slice(0, 10))}: active ${pct(fin.rows.active.recall_at_10pct)} vs EPSS ${pct((fin.rows.epss || {}).recall_at_10pct)} recall @10%. See the Test tab.`
+                                   : "Test split not scored yet: <code>edgewatch final</code>, once, after freezing."),
+    ];
+    set("rule", rowsHtml.join(""));
+    set("rule-hint", "applied to the rolling evaluation · paired check vs EPSS");
+    return true;
+  }
+
+  async function loadAll() {
+    await load();
+    const v = await loadRolling();
+    renderDecision(v);
+  }
+
   document.querySelectorAll("#split button").forEach((b) => b.addEventListener("click", () => {
     document.querySelectorAll("#split button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
     state.split = b.dataset.v;
-    load().catch(console.error);
+    loadAll().catch(console.error);
   }));
-  load().catch(console.error);
+  loadAll().catch(console.error);
 })();

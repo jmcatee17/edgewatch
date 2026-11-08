@@ -1,0 +1,237 @@
+"""Written briefs for flagged CVEs, from base Llama 3.2 3B (no fine-tuning).
+
+The fine-tuned LLM couldn't rank CVEs (Week 3, Track B), but writing a short,
+plain summary of facts it is given is what an instruction-tuned model does
+well. The ranking comes from the selected model; the LLM only explains.
+
+What the LLM sees (all known on day one, nothing from hindsight):
+    the same day-one text the encoder reads (vendor, device, CVSS, weakness,
+    vendor KEV history, references, description), EPSS at publication if
+    scored, and where the CVE ranked among the period's core edge CVEs.
+It never sees the label, the KEV date, or anything published later.
+
+Output: 3-4 sentences for a defender. Generation is greedy (temperature 0),
+so the same CVE and prompt version always give the same text.
+
+Automatic checks (stored as `flags`, for the human spot-check to prioritise):
+    claims_exploited   says this CVE is exploited / in KEV (unknowable on day one)
+    wrong_cvss         quotes a CVSS score that isn't the day-one score
+    wrong_kev_count    quotes a vendor KEV count that isn't in the facts
+    other_cve          names a different CVE id
+    names_actor        names a threat actor (not in the facts)
+    length             fewer than 2 or more than 5 sentences
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+
+import numpy as np
+import pandas as pd
+
+from ..db import connect, utcnow
+from .text import build_text
+
+os.environ.setdefault("MLX_MPI_LIBNAME", "edgewatch-no-mpi")   # see llm.py: Anaconda MPICH
+log = logging.getLogger(__name__)
+
+PROMPT_VERSION = "1"
+DEFAULT_EXPLAINER = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+
+SYSTEM = (
+    "You are a vulnerability intelligence analyst writing for network defenders. "
+    "You write short, factual briefs about newly published vulnerabilities in "
+    "internet-facing edge devices such as firewalls, VPN gateways and routers.")
+
+INSTRUCTIONS = """Write a brief of 3 to 4 sentences, in plain prose, about the vulnerability above.
+Cover: what device is affected and why its exposure matters; what about the flaw (attack vector, privileges, impact, weakness) would or would not attract attackers; and what a defender should do now.
+Rules:
+- Use only the facts given. Do not invent versions, patches, threat actors or other CVE numbers.
+- Do not say the vulnerability is exploited or listed in KEV; that is not known yet.
+- If you mention the CVSS score or the vendor's KEV history, use the exact numbers given.
+- No lists, no headings, no preamble."""
+
+
+def facts(row, rank_pct: float | None = None, graded_n: int | None = None) -> str:
+    get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
+    lines = [f"CVE: {get('cve_id')}  (published {get('published')})", build_text(row, max_desc_chars=1500)]
+    epss = get("epss")
+    if epss is not None and not (isinstance(epss, float) and np.isnan(epss)):
+        lines.append(f"EPSS at publication: {float(epss):.3f} (estimated probability of exploitation "
+                     f"activity in the next 30 days)")
+    if rank_pct is not None:
+        where = f"top {max(rank_pct * 100, 1):.0f}%" if rank_pct < 0.5 else f"bottom {max((1 - rank_pct) * 100, 1):.0f}%"
+        lines.append(f"EdgeWatch ranking: {where} of {graded_n or 'the'} core edge vulnerabilities this period")
+    return "\n".join(lines)
+
+
+def messages(row, rank_pct=None, graded_n=None) -> list[dict]:
+    return [{"role": "system", "content": SYSTEM},
+            {"role": "user", "content": facts(row, rank_pct, graded_n) + "\n\n" + INSTRUCTIONS}]
+
+
+# ------------------------------------------------------------------ checks
+
+_EXPLOITED = re.compile(
+    r"\b(?:is|are|has been|have been|being|was|were)\s+(?:actively\s+|already\s+)?exploited\b"
+    r"|\bexploited in the wild\b|\bactive(?:ly)? exploitation\b"
+    r"|\b(?:added to|listed in|in) (?:the )?(?:CISA'?s? )?(?:KEV|Known Exploited Vulnerabilities)\b", re.I)
+_CVSS = re.compile(r"CVSS(?:\s*v?\d(?:\.\d)?)?[^.\d]{0,30}?(\d{1,2}\.\d)\b", re.I)
+_KEV_COUNT = re.compile(r"\b(\d+)\s+(?:earlier |previous |prior |past )?(?:KEV|known[- ]exploited)", re.I)
+_CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
+_ACTOR = re.compile(r"\b(?:APT\s?\d+|\w+ (?:Typhoon|Panda|Bear|Spider|Kitten|Chollima|Blizzard|Sleet|Tempest)"
+                    r"|Lazarus|Sandworm|Kimsuky|LockBit|Cl0p|Conti|Akira)\b")
+
+
+def sentences(text: str) -> int:
+    return len([s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if len(s) > 3])
+
+
+def check(text: str, row) -> list[str]:
+    get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
+    flags = []
+    if _EXPLOITED.search(text):
+        flags.append("claims_exploited")
+    cvss = get("cvss_day1")
+    for m in _CVSS.finditer(text):
+        if cvss is None or (isinstance(cvss, float) and np.isnan(cvss)) or abs(float(m.group(1)) - float(cvss)) > 0.05:
+            flags.append("wrong_cvss")
+            break
+    allowed = {int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)}
+    if any(int(m.group(1)) not in allowed for m in _KEV_COUNT.finditer(text)):
+        flags.append("wrong_kev_count")
+    own = (get("cve_id") or "").upper()
+    if any(c.upper() != own for c in _CVE.findall(text)):
+        flags.append("other_cve")
+    if _ACTOR.search(text):
+        flags.append("names_actor")
+    if not 2 <= sentences(text) <= 5:
+        flags.append("length")
+    return flags
+
+
+# ------------------------------------------------------------------ generation
+
+class Explainer:
+    def __init__(self, model: str = DEFAULT_EXPLAINER, max_tokens: int = 220, generator=None):
+        self.model_id, self.max_tokens = model, max_tokens
+        self._gen = generator          # tests inject a fake: (messages) -> text
+        self._loaded = None
+
+    def _load(self):
+        from mlx_lm import load
+        self._loaded = load(self.model_id)
+
+    def __call__(self, msgs: list[dict]) -> str:
+        if self._gen:
+            return self._gen(msgs)
+        if self._loaded is None:
+            self._load()
+        from mlx_lm import generate
+        from mlx_lm.sample_utils import make_sampler
+        model, tok = self._loaded
+        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, return_dict=False)
+        text = generate(model, tok, prompt=list(prompt), max_tokens=self.max_tokens,
+                        sampler=make_sampler(temp=0.0), verbose=False)
+        return clean(text)
+
+
+def clean(text: str) -> str:
+    text = re.sub(r"^\s*(?:Here is|Here's)[^:\n]*:\s*", "", text.strip(), flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    # drop a trailing half sentence if generation hit the token limit
+    if text and text[-1] not in ".!?" and re.search(r"[.!?]", text):
+        text = text[: max(text.rfind("."), text.rfind("!"), text.rfind("?")) + 1]
+    return text
+
+
+def flagged(conn, run_id: int, split: str, budget: float = 0.10) -> pd.DataFrame:
+    """The run's top `budget` share of graded core edge CVEs in `split`, with rank positions."""
+    from .runner import graded_frame
+    g = graded_frame(conn, split)
+    if split == "live":   # live CVEs have no closed label yet: rank every scored core CVE
+        g = pd.read_sql_query("SELECT cve_id, published FROM labels WHERE split = 'live' AND segment = 'core'", conn)
+    got = dict(conn.execute("SELECT cve_id, score FROM predictions WHERE run_id = ? AND split = ?",
+                            (run_id, split)).fetchall())
+    if not got:
+        raise RuntimeError(f"run #{run_id} has no {split} predictions")
+    g = g[g["cve_id"].isin(got)].copy()
+    g["score"] = [got[c] if got[c] is not None else -np.inf for c in g["cve_id"]]
+    g = g.sort_values("score", ascending=False, kind="mergesort").reset_index(drop=True)
+    g["rank_pct"] = np.arange(len(g)) / max(len(g), 1)
+    k = max(1, int(round(budget * len(g))))
+    out = g.head(k).copy()
+    out.attrs["graded_n"] = len(g)
+    return out
+
+
+def explain_run(run_id: int, split: str = "val", budget: float = 0.10, cve_ids: list[str] | None = None,
+                explainer: Explainer | None = None, redo: bool = False, df: pd.DataFrame | None = None) -> list[dict]:
+    """Write and store briefs for a run's flagged CVEs (or the given CVE ids)."""
+    from .data import load_frame
+    explainer = explainer or Explainer()
+    with connect(readonly=True) as conn:
+        top = flagged(conn, run_id, split, budget)
+        n = top.attrs["graded_n"]
+        if cve_ids:
+            all_ranked = flagged(conn, run_id, split, 1.0)
+            top = all_ranked[all_ranked["cve_id"].isin(cve_ids)]
+        have = {r[0] for r in conn.execute(
+            "SELECT cve_id FROM explanations WHERE run_id = ? AND prompt_version = ?", (run_id, PROMPT_VERSION))}
+        if df is None:
+            df = load_frame(conn, splits=(split,))
+    rows = df.set_index("cve_id")
+    out = []
+    todo = [r for r in top.itertuples() if redo or r.cve_id not in have]
+    log.info("explaining %d CVEs for run #%d (%s, %d already done)", len(todo), run_id, split, len(top) - len(todo))
+    for i, r in enumerate(todo, 1):
+        if r.cve_id not in rows.index:
+            log.warning("%s not in the modeling set; skipped", r.cve_id)
+            continue
+        row = {"cve_id": r.cve_id, **rows.loc[r.cve_id].to_dict()}
+        t0 = time.time()
+        text = explainer(messages(row, r.rank_pct, n))
+        secs = time.time() - t0
+        flags = check(text, row)
+        with connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO explanations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (r.cve_id, run_id, PROMPT_VERSION, explainer.model_id, split, float(r.rank_pct),
+                          text, json.dumps(flags), round(secs, 2), utcnow()))
+        log.info("[%d/%d] %s (%.1fs)%s", i, len(todo), r.cve_id, secs, f"  flags: {', '.join(flags)}" if flags else "")
+        out.append({"cve_id": r.cve_id, "text": text, "flags": flags})
+    return out
+
+
+def review_sheet(run_id: int, split: str, path, df: pd.DataFrame | None = None) -> dict:
+    """CSV for the human spot-check: brief, automatic flags, the day-one facts, and
+    (in separate hindsight columns) what actually happened."""
+    import csv
+    from .data import load_frame
+    from ..config import settings
+    w = settings.primary_window
+    with connect(readonly=True) as conn:
+        ex = pd.read_sql_query(
+            f"""SELECT e.cve_id, e.rank_pct, e.text, e.flags, l.label_{w} AS exploited_{w}d, l.days_to_kev
+                FROM explanations e JOIN labels l USING (cve_id)
+                WHERE e.run_id = ? AND e.split = ? AND e.prompt_version = ?
+                ORDER BY e.rank_pct""", conn, params=(run_id, split, PROMPT_VERSION))
+        df = (df if df is not None else load_frame(conn, splits=(split,))).set_index("cve_id")
+    with open(path, "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["cve_id", "rank_top_pct", "brief", "auto_flags", "vendor", "product", "cvss_day1",
+                     "vendor_prior_kev", "epss", "description",
+                     f"HINDSIGHT_exploited_{w}d", "HINDSIGHT_days_to_kev",
+                     "REVIEW_accurate (y/n)", "REVIEW_useful (1-5)", "REVIEW_notes"])
+        for r in ex.itertuples():
+            d = df.loc[r.cve_id] if r.cve_id in df.index else {}
+            g = (lambda k: d.get(k) if hasattr(d, "get") else None)
+            wr.writerow([r.cve_id, round(r.rank_pct * 100, 1), r.text, ", ".join(json.loads(r.flags or "[]")),
+                         g("edge_vendor") or g("vendor"), g("product"), g("cvss_day1"), g("vendor_prior_kev"),
+                         g("epss"), (g("description") or "")[:600],
+                         getattr(r, f"exploited_{w}d"), r.days_to_kev, "", "", ""])
+    flags = [f for x in ex["flags"] for f in json.loads(x or "[]")]
+    return {"rows": int(len(ex)), "flagged_rows": int(sum(bool(json.loads(x or "[]")) for x in ex["flags"])),
+            "flag_counts": {f: flags.count(f) for f in sorted(set(flags))}}

@@ -74,7 +74,10 @@ class EncoderModel:
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
         extra = {"reference_compile": False} if "modernbert" in self.base.lower() else {}
         tok = AutoTokenizer.from_pretrained(self.base)
-        model = AutoModelForSequenceClassification.from_pretrained(self.base, num_labels=1, **extra)
+        try:
+            model = AutoModelForSequenceClassification.from_pretrained(self.base, num_labels=1, **extra)
+        except TypeError:   # newer transformers no longer take reference_compile here
+            model = AutoModelForSequenceClassification.from_pretrained(self.base, num_labels=1)
         return model, tok
 
     # ------------------------------------------------------------------ helpers
@@ -172,6 +175,23 @@ class EncoderModel:
         enc = self._encode([build_text(r) for r in df.to_dict("records")])
         logits = self._logits(enc) + self.logit_shift
         return 1 / (1 + np.exp(-logits))
+
+    @classmethod
+    def load(cls, path: Path, device: str | None = None) -> "EncoderModel":
+        """A trained run saved by after_register (models/<name>-run<id>/), ready to score."""
+        import json
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        path = Path(path)
+        params = json.loads((path / "edgewatch.json").read_text())
+        keep = {k: params[k] for k in ("max_len", "seed") if k in params}
+        m = cls(name=path.name.rsplit("-run", 1)[0], base=str(path), device=device, **keep)
+        m.params = params
+        m.logit_shift = float(params.get("logit_shift", 0.0))
+        m.device = pick_device(device)
+        m.tokenizer = AutoTokenizer.from_pretrained(path)
+        # the saved config already carries the training-time settings (e.g. reference_compile)
+        m.model = AutoModelForSequenceClassification.from_pretrained(path).to(m.device)
+        return m
 
     def after_register(self, run_id: int) -> None:
         """Save the weights next to the registry entry: models/<name>-run<id>/."""

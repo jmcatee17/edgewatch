@@ -30,6 +30,11 @@
     <div class="panel-body flush scroll" id="t-board"></div>
   </section>
 
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Rolling evaluation</h2><span class="hint" id="roll-hint">earlier half-years, each graded by models trained only on what came before</span></div>
+    <div class="panel-body flush scroll" id="t-roll"></div>
+  </section>
+
   <section class="panel span-7">
     <div class="panel-head">
       <h2>Catch curve</h2><span class="hint">top 4 candidates + EPSS and CVSS · caught vs share reviewed</span>
@@ -58,7 +63,7 @@
   </section>
 
   <section class="panel span-12">
-    <div class="panel-head"><h2>Selection rule</h2><span class="hint">fixed before training · applied on validation only</span></div>
+    <div class="panel-head"><h2>Selection rule</h2><span class="hint" id="rule-hint">fixed before training · paired check vs EPSS</span></div>
     <div class="panel-body" id="rule"></div>
   </section>
 </div>

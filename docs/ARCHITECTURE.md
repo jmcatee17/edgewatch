@@ -688,6 +688,18 @@ stays in the Hugging Face cache.
 header. Training and scoring render the template the same way, so it's consistent
 within a run; the model has no reason to rely on it.
 
+**Runtime details.** MLX tries to load an MPI library for multi-machine training;
+Anaconda's MPICH makes it abort, so `llm.py` sets `MLX_MPI_LIBNAME` to a name that
+doesn't exist (single process). The Yes−No gap is taken in float32 (in bfloat16 it
+rounds to a handful of values and creates ties). Checkpoints whose scores are NaN
+(training diverged) are skipped. The full `mlx_lm` output is kept in
+`models/<name>-<time>/training.log`; `--reuse` re-picks a checkpoint from such a folder.
+
+**Result.** Neither run learned the task: training loss settled at the level of
+predicting the base rate, scores were nearly constant, and validation AP was ~5–6%
+(random ≈ 4.7%). One Yes/No token per example is a weak learning signal with ~250
+positives; the encoder's classification head learns from the same data far better.
+
 ### 11.7 Ensembles (`modeling/ensemble.py`)
 
 An `EnsembleModel` has no training. It reads each member's stored scores from
@@ -728,15 +740,20 @@ Average precision handles ties the same way.
 Why recall at a budget rather than "top 10 per week": core edge arrives at only
 5–7 CVEs a week, so a weekly top 10 would include nearly everything.
 
-### 12.3 Selection rule (fixed before training)
+### 12.3 Selection rule (fixed before training; evidence widened in Week 4)
 
-1. Compare on **validation** only. **Primary:** recall @10% on core edge.
-2. Tie-break within 2 points: median days of warning, then average precision.
-3. The winner must beat EPSS at publication on the primary metric, or production
-   stays on the best baseline.
-4. Practical gate: score one day's new CVEs in under 10 minutes on the Mac.
-5. Then score **test once** (`--final`) for the report. The runner-up runs in
-   shadow mode in production.
+1. **Primary:** recall @10% on core edge, **pooled over the rolling folds** (12.5).
+   Validation alone (14 exploited) can't separate the top models.
+2. Tie-break within 2 points: median days of warning, then average precision
+   (applied among the models that clear rule 3).
+3. A learned model must beat EPSS by the **paired** check: the 90% range of
+   (model − EPSS) on the same resampled weeks is above zero. Otherwise production
+   stays on the best baseline, and the best learned model runs in shadow.
+4. Practical gate: score 200 new CVEs in under 10 minutes on the Mac (projected from
+   the rolling runs' scoring time).
+5. Then freeze, and score **test once** (`edgewatch final`) for the report.
+
+Code: `modeling/selection.py` (`select`, `freeze`, `final`).
 
 ### 12.4 Current leaderboard (validation: 298 core edge CVEs, 14 exploited)
 
@@ -749,11 +766,85 @@ Why recall at a budget rather than "top 10 per week": core edge arrives at only
 | Encoder, lr 1e-5, seeds 1 and 2 | 43% | 30%, 23% | +0 |
 | EPSS | 43% | 31% | reference |
 | Tabular | 21% | 12% | −21 (−42 to +20) |
+| Llama 3.2 3B + LoRA (two runs) | 0–17% | 5–6% | well below |
 
 Seed reruns showed the 50% single-encoder result was partly luck (typical ≈ 43%).
 The encoder and EPSS catch largely different exploited CVEs (3 both, 3 each alone,
 5 neither), which is why combining them helps. No paired range is entirely above
 zero yet: validation alone can't separate these models.
+
+### 12.5 Rolling evaluation (`modeling/rolling.py`)
+
+```mermaid
+gantt
+    dateFormat YYYY-MM-DD
+    axisFormat %Y-%m
+    section 2023H2
+    train :2021-11-03, 2023-06-01
+    grade :crit, 2023-07-01, 2023-12-31
+    section 2024H1
+    train :2021-11-03, 2023-12-02
+    grade :crit, 2024-01-01, 2024-06-30
+    section 2024H2
+    train :2021-11-03, 2024-06-01
+    grade :crit, 2024-07-01, 2024-12-31
+    section 2025H1 (validation)
+    train :2021-11-03, 2024-12-02
+    grade :crit, 2025-01-01, 2025-06-30
+```
+
+- **Folds** (`default_folds`): half-years from 2023-07 to the end of validation.
+  Training rows are CVEs published before `start − 30 days` (the **embargo**: on a
+  period's first day, the 30-day labels of the previous month aren't known yet).
+  Graded rows are core edge CVEs published in the period. Test rows are never used.
+- **Models**: `cvss`, `epss`, `tabular`, and `encoder-s{seed}` with the Week 3 recipe
+  (`ENCODER_RECIPE`: lr 1e-5, 3 epochs). Nothing is tuned on the folds; each encoder
+  still picks its best epoch on the last 3 months of its own training rows.
+- **Combinations** (`COMBOS`), rank-averaged within each fold: `encoder-ens` (all seeds
+  present in every fold), `encoder-ens+epss`, `+cvss`, `+epss+cvss`.
+- **Storage**: `rolling_runs` (one row per fold × model, with timing) and
+  `rolling_predictions`. `run_rolling` skips stored pairs, so it resumes after Ctrl-C.
+- **Pooling**: each model's scores become percentile ranks within their fold, then
+  folds are concatenated and graded with `metrics.evaluate`: a 10% budget then means
+  the top 10% of each half-year. The 90% ranges and the paired comparison resample
+  weeks across all folds.
+- **Day-one caveat**: NVD history begins about Nov 2023, so 2023H2 (and early
+  2024H1) is read from vendor (CNA) records. `pooled_day_one` repeats the numbers on
+  folds with ≥ 80% true day-one text.
+- The report is stored in `pipeline_state['rolling_report']` and served by
+  `GET /api/models/rolling`.
+
+### 12.6 Freeze and the one-time test
+
+`freeze` resolves the chosen rolling names to production runs (trained on the full
+train split): `encoder-s0` → `encoder-lr1e5`, combinations → same-named ensembles
+(built from production members if missing), baselines by name. It stores, in
+`pipeline_state['frozen']`, the active and shadow run ids, every underlying trained run,
+and a SHA-256 of each one's saved weights. `final`:
+
+1. refuses if `final_scored` exists (prints the stored result instead) and checks the
+   weight checksums still match;
+2. scores the test split for every run involved, members before ensembles: baselines
+   from their definition, encoders from `models/<name>-run<id>/` via `EncoderModel.load`,
+   ensembles from their members' new test scores;
+3. writes `metrics.test`, sets `final = 1`, and stores the summary (with the paired
+   comparison vs EPSS) as `final_scored`. After that, `freeze` refuses without `--force`.
+
+### 12.7 Explanations (`modeling/explain.py`)
+
+Base `Llama-3.2-3B-Instruct-4bit`, no fine-tuning: the ranking comes from the selected
+model; the LLM only writes. The prompt (`PROMPT_VERSION = "1"`) holds the day-one text
+(`build_text`), EPSS at publication and the rank ("top 3% of 298 core edge
+vulnerabilities this period"), plus rules: use only these facts, don't claim
+exploitation or KEV listing, quote numbers exactly, 3–4 sentences of prose.
+Generation is greedy (`temp = 0`, max 220 tokens) and `clean()` trims preambles and a
+cut-off final sentence.
+
+`check()` flags `claims_exploited`, `wrong_cvss`, `wrong_kev_count`, `other_cve`,
+`names_actor` and `length`. Briefs go to the `explanations` table keyed by
+(CVE, run, prompt version), so changing the prompt means bumping the version.
+`review_sheet` exports a CSV for the human spot-check, with hindsight columns kept
+separate so the brief is judged on what was knowable on day one.
 
 ---
 
@@ -782,6 +873,7 @@ zero yet: validation alone can't separate these models.
 | `GET /api/kev/recent` | `edge_only`, `limit` | Latest KEV additions with days after publication and CVSS |
 | `GET /api/dataset/summary` | | Counts, tagger recall, snapshot/EPSS coverage, label table |
 | `GET /api/models/leaderboard` | `split` = val, test | Latest run per model name with full metrics and `vs_epss` (paired comparison) |
+| `GET /api/models/rolling` | | Rolling report, selection decision, frozen runs, one-time test result (each null until its command runs) |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -867,8 +959,13 @@ shows test only after a `--final` run.
 | `status` | | Counts, checkpoint table, recent runs |
 | `evaluate` | `--models`, `--final` | Train and grade baselines |
 | `train-encoder` | `--name --base --epochs --lr --batch-size --max-len --pos-share --train-from --seed --device --limit --final` | Track A |
-| `train-llm` | `--name --base --iters --batch-size --lr --rank --num-layers --max-seq-len --pos-share --checkpoints --train-from --seed --limit --grad-checkpoint --final` | Track B |
+| `train-llm` | `--name --base --iters --batch-size --lr --rank --num-layers --max-seq-len --pos-share --checkpoints --train-from --seed --limit --grad-checkpoint --reuse --final` | Track B |
 | `ensemble` | `--name --members --weights --method --final` | Combine stored scores |
+| `rolling run` / `report` | `--models --seeds --folds --redo` | Walk-forward evaluation (resumable) |
+| `select` | | Apply the selection rule to the rolling report |
+| `freeze` | `--active --shadow --force` | Record active/shadow runs + checksums |
+| `final` | | Score the test split once |
+| `explain` | `--model --split --budget --cves --llm --redo --show --review CSV` | Briefs with base Llama; spot-check sheet |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |

@@ -204,6 +204,24 @@ def models_leaderboard(split: Literal["val", "test"] = "val", conn=Depends(db)):
     return leaderboard(conn, split)
 
 
+class RollingView(BaseModel):
+    report: dict | None = None        # per-fold and pooled metrics (edgewatch rolling run)
+    selection: dict | None = None     # the rule's decision (edgewatch select)
+    frozen: dict | None = None        # active / shadow runs (edgewatch freeze)
+    final: dict | None = None         # one-time test result (edgewatch final)
+
+
+@app.get("/api/models/rolling", response_model=RollingView, tags=["models"])
+def models_rolling(conn=Depends(db)):
+    """Week 4: rolling (walk-forward) evaluation, the selection decision, the frozen
+    models and, once scored, the test result. Each part is null until its command runs."""
+    import json
+    from ..db import get_state
+    load = lambda k: json.loads(get_state(conn, k) or "null")  # noqa: E731
+    return {"report": load("rolling_report"), "selection": load("selection"),
+            "frozen": load("frozen"), "final": load("final_scored")}
+
+
 # ------------------------------------------------------------ pages
 
 NAV = [

@@ -22,8 +22,18 @@ BUDGETS = (0.05, 0.10, 0.20)
 MAIN_BUDGET = 0.10
 
 
+def _ranked(scores) -> np.ndarray:
+    """Scores ready to rank: a missing or broken (NaN) score ranks last.
+
+    NaN never equals itself, so the tie-grouping loops below would stall on it."""
+    s = np.asarray(scores, float).copy()
+    s[~np.isfinite(s) & ~np.isposinf(s)] = -np.inf
+    return s
+
+
 def _expected_hits(scores: np.ndarray, labels: np.ndarray, k: float) -> float:
     """Expected exploited CVEs in the top-k, splitting tied groups at the cutoff."""
+    scores = _ranked(scores)
     order = np.argsort(-scores, kind="mergesort")
     s, y = scores[order], labels[order]
     hits, taken, i, n = 0.0, 0.0, 0, len(s)
@@ -60,6 +70,7 @@ def average_precision(scores, labels) -> float | None:
     pos = labels.sum()
     if not pos:
         return None
+    scores = _ranked(scores)
     order = np.argsort(-scores, kind="mergesort")
     s, y = scores[order], labels[order]
     ap, tp, seen, i, n = 0.0, 0.0, 0, 0, len(s)

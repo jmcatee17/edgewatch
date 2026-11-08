@@ -142,6 +142,41 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     message     TEXT
 );
 
+-- Rolling (walk-forward) evaluation: one row per (fold, model) trained, and the
+-- scores it gave that fold's graded CVEs. See modeling/rolling.py.
+CREATE TABLE IF NOT EXISTS rolling_runs (
+    fold            TEXT NOT NULL,              -- e.g. 2024H1
+    model           TEXT NOT NULL,              -- cvss | epss | tabular | encoder-s0 ...
+    family          TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    params          TEXT,                       -- JSON, incl. fit/score timing
+    train_rows      INTEGER,
+    train_positives INTEGER,
+    PRIMARY KEY (fold, model)
+);
+CREATE TABLE IF NOT EXISTS rolling_predictions (
+    fold   TEXT NOT NULL,
+    model  TEXT NOT NULL,
+    cve_id TEXT NOT NULL,
+    score  REAL,
+    PRIMARY KEY (fold, model, cve_id)
+);
+
+-- Written briefs for flagged CVEs (base LLM, no fine-tuning). See modeling/explain.py.
+CREATE TABLE IF NOT EXISTS explanations (
+    cve_id         TEXT NOT NULL,
+    run_id         INTEGER NOT NULL,           -- the model run whose ranking flagged it
+    prompt_version TEXT NOT NULL,
+    llm            TEXT NOT NULL,
+    split          TEXT NOT NULL,
+    rank_pct       REAL,                        -- position in that run's ranking (0 = top)
+    text           TEXT NOT NULL,
+    flags          TEXT,                        -- JSON list of automatic checks that failed
+    seconds        REAL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (cve_id, run_id, prompt_version)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_state (
     key   TEXT PRIMARY KEY,
     value TEXT

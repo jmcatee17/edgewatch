@@ -121,6 +121,10 @@ edgewatch train-llm --name llm-llama3b                             # full run, r
   `--num-layers` (16 top layers get adapters). Out of memory: add `--grad-checkpoint`
   or `--batch-size 2`.
 - Only core edge CVEs are scored (that's what is graded), which keeps inference fast.
+- Result (Nov 2026): it did not learn the task. Two runs (600 steps at lr 1e-4; 2,000 at
+  2e-4, which diverged to NaN at ~1,585) plateaued at the loss of "always say the base
+  rate" and scored near random on validation. The encoder is the text model to use.
+  `--reuse models/<name>-<time>` re-picks a checkpoint from an earlier run without retraining.
 
 ## Ensembles and combinations (no training)
 
@@ -139,6 +143,51 @@ edgewatch ensemble --name text+epss --members encoder-ens,llm-llama3b,epss --wei
 
 The leaderboard's **vs EPSS (paired)** column compares each model with EPSS on the
 *same* resampled weeks. It's green only when the whole 90% range is above zero.
+
+## Week 4: rolling evaluation, selection, freeze, explanations
+
+Validation alone has 14 exploited CVEs, too few to separate the top models. Rolling
+evaluation repeats train-then-grade on four half-years, each with models trained only on
+CVEs published before it (minus a 30-day embargo), for roughly three times the evidence.
+The test split is never touched.
+
+```bash
+edgewatch rolling run            # cvss, epss, tabular + 2 encoder seeds on 4 folds: ~2.5-3 h, resumable
+edgewatch rolling run --seeds 2  # optional later: add a third seed (another ~1-1.5 h)
+edgewatch rolling report         # reprint; also on the Model performance page
+edgewatch select                 # apply the selection rule (below)
+edgewatch freeze                 # record active + shadow runs and weight checksums
+edgewatch final                  # score the TEST split, once
+```
+
+- Folds: 2023H2, 2024H1, 2024H2, 2025H1 (the last is the validation period). The 2023H2
+  fold reads mostly vendor (CNA) records, since NVD history starts ~Nov 2023; the report
+  repeats every number on the day-one folds only.
+- Combinations graded on every fold: `encoder-ens` (all seeds), `+epss`, `+cvss`, `+epss+cvss`.
+- Stop it any time (Ctrl-C); the next `rolling run` continues where it left off.
+
+**Selection rule** (`edgewatch select`): highest pooled recall at a 10% review budget;
+within 2 points, more days of warning, then average precision. A learned model wins only
+if its **paired** difference vs EPSS has a 90% range above zero; otherwise production stays
+on the best baseline and the best learned model runs in **shadow**. `freeze` maps rolling
+names to the production runs trained on the full train split (`encoder-s0` →
+`encoder-lr1e5`, combinations → same-named ensembles, built if missing). `final` refuses
+to run twice and blocks re-freezing afterwards.
+
+**Explanations** with base Llama 3.2 3B (no fine-tuning; it writes, it doesn't rank):
+
+```bash
+edgewatch explain --model encoder-ens+epss --split val          # top 10% (~30 CVEs), ~3-5 s each
+edgewatch explain --model encoder-ens+epss --split val --review data/explanations_review.csv
+```
+
+- Each brief is 3-4 sentences from day-one facts only (same text the encoder reads, plus
+  EPSS and the rank). Greedy decoding, so reruns give the same text.
+- Automatic checks flag briefs that claim exploitation, misquote CVSS or the vendor's KEV
+  count, name another CVE or a threat actor, or have the wrong length.
+- The review sheet has the brief, flags, facts, blank `REVIEW_` columns to fill, and
+  `HINDSIGHT_` columns (what actually happened) for the error analysis.
+- After `freeze`, `--model` defaults to the active model.
 
 ## Schedule the daily job
 
