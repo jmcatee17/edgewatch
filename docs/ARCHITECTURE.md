@@ -25,7 +25,8 @@ how the dashboard is served. For setup and day-to-day commands, see the
 16. [Testing](#16-testing)
 17. [Operations](#17-operations)
 18. [Extending the system](#18-extending-the-system)
-19. [Known limitations and roadmap](#19-known-limitations-and-roadmap)
+19. [Production (Week 5)](#19-production-productionpy-week-5)
+20. [Known limitations and roadmap](#20-known-limitations-and-roadmap)
 
 ---
 
@@ -1081,7 +1082,7 @@ then `edgewatch labels`, and check tagger recall on the dashboard.
 
 ---
 
-## 20. Production (`production.py`, Week 5)
+## 19. Production (`production.py`, Week 5)
 
 `daily` ends with `step_score_live` and `step_explain_live` once something is frozen.
 
@@ -1099,7 +1100,7 @@ then `edgewatch labels`, and check tagger recall on the dashboard.
   failing jobs, snapshot coverage, and `frozen_integrity` (weight checksums, re-verified by
   every `score_live`; a mismatch fails the job).
 
-## 19. Known limitations and roadmap
+## 20. Known limitations and roadmap
 
 **Limitations**
 - **Small evaluation sets:** 14 exploited core edge CVEs in validation and 25 in
