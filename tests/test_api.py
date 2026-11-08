@@ -59,4 +59,8 @@ def test_pages(client):
     assert client.get("/", follow_redirects=False).status_code in (302, 307)
     assert client.get("/performance").status_code == 200
     assert client.get("/api/models/leaderboard").json() == []
-    assert client.get("/brief").status_code == 404
+    assert client.get("/brief").status_code == 200
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/brief").json()["rows"] == []                 # nothing frozen yet
+    h = client.get("/api/health/detail").json()
+    assert {c["check"] for c in h["checks"]} >= {"kev fresh", "frozen weights unchanged"}

@@ -252,7 +252,7 @@ def _score_run(conn, run_id: int, test, train):
     row = conn.execute("SELECT model, family, params FROM model_runs WHERE run_id = ?", (run_id,)).fetchone()
     core = (test["segment"] == "core").to_numpy()
     scores = np.full(len(test), np.nan)
-    if row["family"] == "baseline":
+    if row["family"] in ("baseline", "tabular", "logit"):   # deterministic: refit on train, score test
         m = BASELINES[row["model"]]()
         m.fit(train)
         return m.score(test), m.probabilistic

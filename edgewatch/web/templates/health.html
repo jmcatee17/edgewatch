@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}System health · EdgeWatch{% endblock %}
+{% block crumb %}System health{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>System health</h1>
+    <p>Is the data fresh, is every new CVE scored on day one, and are the frozen models the ones that were evaluated?</p>
+  </div>
+</div>
+<div class="board">
+  <section class="panel span-12"><div class="stats" id="h-stats"></div></section>
+  <section class="panel span-6">
+    <div class="panel-head"><h2>Checks</h2><span class="hint" id="c-hint"></span></div>
+    <div class="panel-body" id="h-checks"></div>
+  </section>
+  <section class="panel span-6">
+    <div class="panel-head"><h2>Live coverage</h2><span class="hint">core edge CVEs published after the test period</span></div>
+    <div class="panel-body flush" id="h-cov"></div>
+  </section>
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Pipeline jobs</h2><span class="hint">latest run of each job</span></div>
+    <div class="panel-body flush scroll" id="h-jobs"></div>
+  </section>
+</div>
+<script src="/static/health.js"></script>
+{% endblock %}

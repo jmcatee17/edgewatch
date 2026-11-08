@@ -59,7 +59,11 @@ COMBOS = {
     "encoder-ens+epss": ["encoder-ens", "epss"],
     "encoder-ens+cvss": ["encoder-ens", "cvss"],
     "encoder-ens+epss+cvss": ["encoder-ens", "epss", "cvss"],
+    # Week 4 candidates, pre-registered 2026-11-08 (see baselines.py)
+    "encoder-ens+tab-epss": ["encoder-ens", "tab-epss"],
+    "encoder-ens+lr-small": ["encoder-ens", "lr-small"],
 }
+LEARNED_TABULAR = ("tab-epss", "lr-small")   # trained like baselines, but compete as learned models
 DAY_ONE_SHARE = 0.8   # folds with at least this share of true NVD day-one history
 
 
@@ -104,7 +108,7 @@ def _members(models: list[str], seeds: list[int]) -> list[str]:
 
 
 def _make(name: str, encoder_factory=None):
-    if name in BASELINE_NAMES:
+    if name in BASELINE_NAMES or name in LEARNED_TABULAR:
         from .baselines import BASELINES
         return BASELINES[name]()
     if name.startswith("encoder-s"):
@@ -235,7 +239,7 @@ def build_report(df: pd.DataFrame | None = None) -> dict:
     # Only models (and encoder seeds) present in EVERY fold, so pooled numbers compare like with like.
     common = set.intersection(*(set(stored[f.name]) for f in folds))
     seeds = sorted(m for m in common if m.startswith("encoder-s"))
-    base = [m for m in BASELINE_NAMES if m in common] + seeds
+    base = [m for m in BASELINE_NAMES + LEARNED_TABULAR if m in common] + seeds
 
     fold_info, frames, cols = [], [], []
     for f in folds:
@@ -276,8 +280,8 @@ def build_report(df: pd.DataFrame | None = None) -> dict:
 
     models = {}
     for n in names:
-        family = ("baseline" if n in BASELINE_NAMES else "encoder" if n.startswith("encoder-s")
-                  else "ensemble")
+        family = ("baseline" if n in BASELINE_NAMES else "tabular" if n in LEARNED_TABULAR
+                  else "encoder" if n.startswith("encoder-s") else "ensemble")
         members = (seeds if n == "encoder-ens" else COMBOS.get(n))
         models[n] = {"family": family, "members": members,
                      "pooled": pooled[n]["metrics"], "vs_epss": pooled[n]["vs_epss"],

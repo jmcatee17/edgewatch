@@ -81,4 +81,92 @@ class TabularBaseline:
         return [{"feature": cols[i], "importance": float(r.importances_mean[i])} for i in order]
 
 
-BASELINES = {"cvss": CVSSBaseline, "epss": EPSSBaseline, "tabular": TabularBaseline}
+# ------------------------------------------------------------------ Week 4 candidates
+# Pre-registered 2026-11-08, from the error analysis, BEFORE scoring them on any fold:
+#   tab-epss   the tabular model plus EPSS and the publication-context features
+#   lr-small   a small, regularized logistic regression on the strongest signals
+# (plus their rank-average with the encoder ensemble, in rolling.COMBOS).
+# Settings are fixed here and not tuned on the folds.
+
+def _logit(p: pd.Series) -> np.ndarray:
+    p = p.astype(float).clip(1e-5, 1 - 1e-5)
+    return np.log(p / (1 - p)).to_numpy()
+
+
+def context_features(df: pd.DataFrame) -> pd.DataFrame:
+    """EPSS and how the CVE was published (alone or in a vendor bundle; auth bypass)."""
+    f = pd.DataFrame(index=df.index)
+    f["epss_logit"] = np.where(df["epss"].notna(), _logit(df["epss"].fillna(0.5)), np.nan)
+    f["epss_missing"] = df["epss"].isna().astype(int)
+    f["sib_vendor_log"] = np.log1p(df["sib_vendor_n"].astype(float))
+    f["sib_auth_bypass_log"] = np.log1p(df["sib_auth_bypass_n"].astype(float))
+    f["self_auth_bypass"] = df["self_auth_bypass"].astype(int)
+    return f
+
+
+class TabularEPSS(TabularBaseline):
+    """Candidate C1: TabularBaseline's 85 features + EPSS + publication context.
+    Gradient boosting handles a missing EPSS natively (no forced bottom rank)."""
+    name, family, probabilistic = "tab-epss", "tabular", True
+
+    def fit(self, train: pd.DataFrame) -> "TabularEPSS":
+        train = train[train["label"].notna()]
+        self.features.fit(train)
+        self.clf.fit(self._X(train), train["label"].astype(int), sample_weight=train["sample_weight"].astype(float))
+        return self
+
+    def _X(self, df: pd.DataFrame) -> pd.DataFrame:
+        return pd.concat([self.features.transform(df), context_features(df)], axis=1)
+
+    def score(self, df: pd.DataFrame) -> np.ndarray:
+        return self.clf.predict_proba(self._X(df))[:, 1]
+
+
+class SmallLogit:
+    """Candidate C2: L2 logistic regression on 12 hand-picked day-one signals.
+    Few parameters, so it can't memorize ~280 positives. Missing EPSS is filled
+    with the training median (plus a flag), not ranked last."""
+    name, family, probabilistic = "lr-small", "logit", True
+    COLS = ["epss_logit", "epss_missing", "sib_vendor_log", "sib_x_core", "self_auth_bypass", "net_noauth",
+            "cvss10", "vendor_kev_365d_log", "seg_core", "kw_rce", "kw_memory", "kw_cmd_injection"]
+
+    def __init__(self, C: float = 0.3):
+        from sklearn.linear_model import LogisticRegression
+        self.params = {"model": "LogisticRegression", "C": C, "features": self.COLS, "standardized": True}
+        self.clf = LogisticRegression(C=C, max_iter=2000)
+        self.fill: dict = {}
+
+    def _X(self, df: pd.DataFrame) -> pd.DataFrame:
+        from .cvss import parse_vector
+        from .features import _KW
+        c = context_features(df)
+        parsed = [parse_vector(v) for v in df["cvss_vector"]]
+        f = pd.DataFrame(index=df.index)
+        f["epss_logit"], f["epss_missing"] = c["epss_logit"], c["epss_missing"]
+        f["sib_vendor_log"], f["self_auth_bypass"] = c["sib_vendor_log"], c["self_auth_bypass"]
+        f["seg_core"] = (df["segment"] == "core").astype(int)
+        f["sib_x_core"] = f["sib_vendor_log"] * f["seg_core"]
+        f["net_noauth"] = [int(p.get("AV") == "N" and p.get("PR") == "N") for p in parsed]
+        f["cvss10"] = df["cvss_day1"].astype(float) / 10
+        f["vendor_kev_365d_log"] = np.log1p(df["vendor_prior_kev_365d"].astype(float))
+        for k in ("kw_rce", "kw_memory", "kw_cmd_injection"):
+            f[k] = [int(bool(_KW[k].search(d or ""))) for d in df["description"]]
+        return f[self.COLS]
+
+    def fit(self, train: pd.DataFrame) -> "SmallLogit":
+        train = train[train["label"].notna()]
+        X = self._X(train)
+        self.fill = {c: float(X[c].median()) for c in ("epss_logit", "cvss10")}
+        X = X.fillna(self.fill)
+        self.mu, self.sd = X.mean(), X.std().replace(0, 1)
+        self.clf.fit((X - self.mu) / self.sd, train["label"].astype(int), sample_weight=train["sample_weight"].astype(float))
+        self.params["coef"] = dict(zip(self.COLS, np.round(self.clf.coef_[0], 3).tolist()))
+        return self
+
+    def score(self, df: pd.DataFrame) -> np.ndarray:
+        X = self._X(df).fillna(self.fill)
+        return self.clf.predict_proba((X - self.mu) / self.sd)[:, 1]
+
+
+BASELINES = {"cvss": CVSSBaseline, "epss": EPSSBaseline, "tabular": TabularBaseline,
+             "tab-epss": TabularEPSS, "lr-small": SmallLogit}

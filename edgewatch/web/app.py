@@ -222,19 +222,41 @@ def models_rolling(conn=Depends(db)):
             "frozen": load("frozen"), "final": load("final_scored")}
 
 
+@app.get("/api/brief", tags=["production"])
+def api_brief(days: int = Query(14, ge=1, le=180), conn=Depends(db)):
+    """Live core edge CVEs from the last `days`, ranked by the frozen active model, with the
+    shadow model's view, EPSS, the written brief and whether KEV has listed them since."""
+    from .. import production
+    return production.brief(conn, days)
+
+
+@app.get("/api/live/scorecard", tags=["production"])
+def api_scorecard(conn=Depends(db)):
+    """Live accuracy of the active and shadow models vs EPSS/CVSS on closed 30-day windows."""
+    from .. import production
+    return production.scorecard(conn)
+
+
+@app.get("/api/health/detail", tags=["system"])
+def api_health_detail(conn=Depends(db)):
+    """Pipeline jobs, data freshness, live coverage and integrity checks."""
+    from .. import production
+    return production.health(conn)
+
+
 # ------------------------------------------------------------ pages
 
 NAV = [
-    ("brief", "Today's brief", "Week 5"),
+    ("brief", "Today's brief", None),
     ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
-    ("health", "System health", "Week 3"),
+    ("health", "System health", None),
 ]
 
 
 @app.get("/", include_in_schema=False)
 def index():
-    return RedirectResponse("/landscape")
+    return RedirectResponse("/brief")
 
 
 @app.get("/landscape", response_class=HTMLResponse, include_in_schema=False)
@@ -251,6 +273,24 @@ def performance_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "performance.html", {
         "nav": NAV, "active": "performance", "window": settings.primary_window,
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/brief", response_class=HTMLResponse, include_in_schema=False)
+def brief_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "brief.html", {
+        "nav": NAV, "active": "brief", "window": settings.primary_window,
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/health", response_class=HTMLResponse, include_in_schema=False)
+def health_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "health.html", {
+        "nav": NAV, "active": "health",
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

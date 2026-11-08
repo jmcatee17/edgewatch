@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Today's brief · EdgeWatch{% endblock %}
+{% block crumb %}Today's brief{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Today's brief</h1>
+    <p id="b-sub">New edge-device vulnerabilities ranked by the production model, with a written brief for each flagged one.</p>
+  </div>
+  <div class="seg" id="days" role="group" aria-label="Published within">
+    <button data-v="3" aria-pressed="false">3D</button>
+    <button data-v="7" aria-pressed="false">7D</button>
+    <button data-v="14" aria-pressed="true">14D</button>
+    <button data-v="30" aria-pressed="false">30D</button>
+  </div>
+</div>
+
+<div class="board">
+  <section class="panel span-12">
+    <div class="kpis">
+      <div class="kpi"><div class="label">New core edge CVEs</div><div class="row"><div class="value" id="k-new">–</div></div><div class="note" id="k-new-note"></div></div>
+      <div class="kpi"><div class="label">Flagged for review</div><div class="row"><div class="value" id="k-flag">–</div></div><div class="note" id="k-flag-note"></div></div>
+      <div class="kpi"><div class="label">Already in KEV</div><div class="row"><div class="value" id="k-kev">–</div></div><div class="note" id="k-kev-note"></div></div>
+      <div class="kpi"><div class="label">Live recall @10%</div><div class="row"><div class="value" id="k-live">–</div></div><div class="note" id="k-live-note"></div></div>
+    </div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Ranked queue</h2><span class="hint" id="q-hint"></span>
+      <div class="tools"><button class="btn-link" id="only-flag" aria-pressed="false">Flagged only</button></div></div>
+    <div class="panel-body flush scroll" id="t-queue"></div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Live scorecard</h2><span class="hint" id="s-hint">CVEs whose 30-day window has closed</span></div>
+    <div class="panel-body flush scroll" id="t-score"></div>
+  </section>
+</div>
+<script src="/static/brief.js"></script>
+{% endblock %}

@@ -308,6 +308,27 @@ def _explain(args) -> None:
           f"--review data/explanations_review.csv")
 
 
+def _live(args) -> None:
+    from . import production
+    if args.action == "score":
+        counts = production.score_live()
+        print("scored:", ", ".join(f"run #{k}: {v}" for k, v in counts.items()) or "nothing new")
+        problems = production.check_integrity()
+        print("frozen weights:", "; ".join(problems) if problems else "checksums match")
+    elif args.action == "explain":
+        print(f"{production.explain_live()} new briefs")
+    else:
+        with connect(readonly=True) as conn:
+            sc = production.scorecard(conn)
+        print(f"LIVE SCORECARD: core edge, {sc['closed']} CVEs with a closed {sc['window']}-day window "
+              f"({sc['closed_positives']} exploited), {sc['open']} still open")
+        for r in sc["rows"]:
+            rec = "-" if r.get("recall_at_10pct") is None else f"{r['recall_at_10pct'] * 100:.0f}%"
+            ap = "-" if r.get("avg_precision") is None else f"{r['avg_precision'] * 100:.0f}%"
+            print(f"  {r['role']:<7} {r['model']:<22} scored {r['scored']:>5}  recall@10% {rec:>5}  avg prec {ap:>5}  "
+                  f"flagged now {r['flagged_now']:>3}  flagged & already in KEV: {', '.join(r['flagged_in_kev']) or '-'}")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="edgewatch", description="Edge-device exploitation early warning")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -329,7 +350,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("epss", help="EPSS scores at publication for edge CVEs")
     sub.add_parser("labels", help="build 30/60/90-day KEV labels and splits")
     ev = sub.add_parser("evaluate", help="train/score baselines and grade them on validation")
-    ev.add_argument("--models", default="cvss,epss,tabular", help="comma-separated: cvss,epss,tabular")
+    ev.add_argument("--models", default="cvss,epss,tabular", help="comma-separated: cvss,epss,tabular,tab-epss,lr-small")
     ev.add_argument("--final", action="store_true",
                     help="ALSO score the test split. Do this once, at the end, for the final report")
     te = sub.add_parser("train-encoder", help="Week 3 Track A: fine-tune ModernBERT + classification head, grade on validation")
@@ -373,7 +394,7 @@ def main(argv: list[str] | None = None) -> None:
     en.add_argument("--final", action="store_true", help="ALSO score the test split (members need test scores)")
     ro = sub.add_parser("rolling", help="Week 4: walk-forward evaluation over earlier half-years (more exploited CVEs)")
     ro.add_argument("action", choices=["run", "report"], help="run: train/score missing folds (resumable); report: reprint")
-    ro.add_argument("--models", default="cvss,epss,tabular,encoder", help="comma-separated: cvss,epss,tabular,encoder")
+    ro.add_argument("--models", default="cvss,epss,tabular,encoder", help="comma-separated: cvss,epss,tabular,tab-epss,lr-small,encoder")
     ro.add_argument("--seeds", default="0,1", help="encoder seeds per fold (each ~15-25 min on the Mac)")
     ro.add_argument("--folds", help="only these folds, e.g. 2024H1,2024H2")
     ro.add_argument("--redo", action="store_true", help="re-run pairs that are already stored")
@@ -392,6 +413,8 @@ def main(argv: list[str] | None = None) -> None:
     ex.add_argument("--redo", action="store_true", help="rewrite briefs that already exist")
     ex.add_argument("--show", type=int, default=5, help="print this many briefs")
     ex.add_argument("--review", metavar="CSV", help="instead: export stored briefs as a spot-check sheet")
+    lv = sub.add_parser("live", help="Week 5: score/explain live CVEs with the frozen models, or show the live scorecard")
+    lv.add_argument("action", choices=["score", "explain", "scorecard"])
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
@@ -446,6 +469,8 @@ def main(argv: list[str] | None = None) -> None:
             _final()
         case "explain":
             _explain(args)
+        case "live":
+            _live(args)
         case "ensemble":
             _ensemble(args)
         case "show-text":

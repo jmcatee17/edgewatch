@@ -120,6 +120,36 @@ def test_tabular_learns_an_obvious_signal():
     assert s[test["label"].to_numpy() == 1].mean() > s[test["label"].to_numpy() == 0].mean() + 0.2
 
 
+@pytest.mark.parametrize("name", ["tab-epss", "lr-small"])
+def test_week4_candidates_use_epss_and_publication_context(name):
+    """Pre-registered candidates: learn from EPSS plus 'published alone' context, and
+    score CVEs that EPSS never scored instead of ranking them last."""
+    from edgewatch.modeling.baselines import BASELINES
+    rng = np.random.default_rng(1)
+    n = 1200
+    alone = rng.random(n) < 0.3
+    epss = rng.random(n) * 0.05
+    label = ((alone & (rng.random(n) < 0.4)) | (epss > 0.045)).astype(float)
+    epss = np.where(rng.random(n) < 0.05, np.nan, epss)
+    df = pd.DataFrame({
+        "cve_id": [f"CVE-{i}" for i in range(n)], "description": "remote code execution",
+        "cvss_day1": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "cwe_ids": [["CWE-78"]] * n, "is_edge": 1, "segment": "core", "edge_category": "firewall_vpn",
+        "vendor_prior_kev": 3, "vendor_prior_kev_365d": 1, "reference_urls": [["https://vendor/adv"]] * n,
+        "label": label, "sample_weight": 1.0, "epss": epss,
+        "sib_vendor_n": np.where(alone, 0, 20), "sib_auth_bypass_n": 0, "self_auth_bypass": 0,
+    })
+    m = BASELINES[name]().fit(df.iloc[:800])
+    t = df.iloc[800:]
+    s = m.score(t)
+    assert np.isfinite(s).all()                                        # missing EPSS still scored
+    y = t["label"].to_numpy() == 1
+    assert s[y].mean() > s[~y].mean() + 0.1
+    a = t["sib_vendor_n"].to_numpy() == 0
+    assert s[a].mean() > s[~a].mean()                                  # published alone ranks higher
+    assert m.family in ("tabular", "logit")                            # competes as a learned model
+
+
 def test_calibration_skips_unscored_rows():
     df = _frame()
     scores = np.full(len(df), 0.05)

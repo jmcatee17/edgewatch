@@ -210,6 +210,8 @@ footer a { color: var(--text-2); }
 @media (max-width: 560px) {
   :root { --rail: 0px; }
   .rail { display: none; }
+  .shell { grid-template-columns: minmax(0, 1fr); }   /* without the rail, content takes the only column */
+  .page-title { flex-wrap: wrap; gap: 10px; }
   main { padding: 12px 12px 24px; }
   .topbar { padding: 0 12px; }
   .crumbs .lead { display: none; }
