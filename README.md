@@ -223,6 +223,13 @@ edgewatch serve            # / opens Today's brief; System health is the last ic
   EPSS's first score, as in the evaluation.
 - "Flagged" means in the top 10% of what the model scored in the trailing 180 days.
 - The daily job checks the frozen weights' checksums and fails loudly if they changed.
+- The live scorecard only counts CVEs whose 30-day window ended before the last KEV refresh.
+
+**Promotion** (rule recorded 2026-11-08, before the test split was scored):
+`edgewatch promote` makes the shadow the active model only if, on the test split, its paired
+difference vs the active model has a 90% range above zero. Failing that, it also qualifies on
+the live scorecard once there are at least 30 exploited CVEs in closed windows and the same
+check passes. Without `--yes` it only reports.
 
 ## Schedule the daily job
 

@@ -334,6 +334,25 @@ def _live(args) -> None:
                   f"flagged now {r['flagged_now']:>3}  flagged & already in KEV: {', '.join(r['flagged_in_kev']) or '-'}")
 
 
+def _promote(args) -> None:
+    from .modeling.selection import promote, promotion_check
+    with connect(readonly=True) as conn:
+        c = promotion_check(conn)
+    print(f"PROMOTION CHECK: shadow {c.get('shadow')} vs active {c.get('active')}")
+    print(f"  rule: {c['rule']}")
+    for r in c["reasons"]:
+        print(f"  - {r}")
+    if not c["eligible"]:
+        print("\nNot eligible: production stays as frozen.")
+        return
+    if not args.yes:
+        print("\nEligible. Run `edgewatch promote --yes` to make the shadow the active model.")
+        return
+    out = promote()
+    print(f"\nPromoted: active is now {out['frozen']['active']['model']} (run #{out['frozen']['active']['run_id']}), "
+          f"shadow {out['frozen']['shadow']['model']}.")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="edgewatch", description="Edge-device exploitation early warning")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -420,6 +439,8 @@ def main(argv: list[str] | None = None) -> None:
     ex.add_argument("--review", metavar="CSV", help="instead: export stored briefs as a spot-check sheet")
     lv = sub.add_parser("live", help="Week 5: score/explain live CVEs with the frozen models, or show the live scorecard")
     lv.add_argument("action", choices=["score", "explain", "scorecard"])
+    pr = sub.add_parser("promote", help="check the pre-registered rule for making the shadow the active model")
+    pr.add_argument("--yes", action="store_true", help="swap active and shadow if the rule is met")
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
@@ -476,6 +497,8 @@ def main(argv: list[str] | None = None) -> None:
             _explain(args)
         case "live":
             _live(args)
+        case "promote":
+            _promote(args)
         case "ensemble":
             _ensemble(args)
         case "show-text":

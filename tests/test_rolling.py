@@ -221,3 +221,29 @@ def test_freeze_trains_a_missing_candidate_run(env, monkeypatch):
     monkeypatch.setattr(runner, "load_dataset", lambda: (df, {}))
     f = sel.freeze("epss", "lr-small")
     assert trained == ["lr-small"] and f["shadow"]["model"] == "lr-small"
+
+
+def test_promotion_only_when_pre_registered_rule_is_met(env):
+    sel, runner = env["selection"], env["runner"]
+    df = _df()
+    _register(runner, "cvss", "baseline", df, {"val": lambda p: p["cvss_day1"].to_numpy(float)})
+    _register(runner, "epss", "baseline", df, {"val": lambda p: p["epss"].to_numpy(float)})
+    from edgewatch.modeling.ensemble import EnsembleModel
+    runner.fit_and_register(EnsembleModel("cvss+epss", ["cvss", "epss"]), df, {"coverage": {}})
+    sel.freeze("cvss", "epss")           # synthetic EPSS tracks the label closely; CVSS doesn't
+    with env["db"].connect() as conn:
+        conn.executemany(
+            "INSERT INTO labels (cve_id, published, is_edge, label_30, split, segment, built_at) "
+            "VALUES (?,?,1,?, 'test', 'core', 'x')",
+            [(r.cve_id, r.published.isoformat(), r.label) for r in df[df.split == "test"].itertuples()])
+        c = sel.promotion_check(conn)
+    assert not c["eligible"] and "test split not scored yet" in c["reasons"][0]
+    with pytest.raises(RuntimeError, match="rule not met"):
+        sel.promote()
+    sel.final(df=df)
+    with env["db"].connect() as conn:
+        c = sel.promotion_check(conn)
+    assert c["eligible"] and c["basis"]["split"] == "test", c
+    out = sel.promote()
+    assert out["frozen"]["active"]["model"] == "epss" and out["frozen"]["shadow"]["model"] == "cvss"
+    assert out["frozen"]["promotion"]["previous_active"] == "cvss"

@@ -201,9 +201,10 @@ def _fingerprint(conn, run_id: int) -> dict:
     return out
 
 
-def freeze(active: str | None = None, shadow: str | None = None, force: bool = False) -> dict:
+def freeze(active: str | None = None, shadow: str | None = None, force: bool = False,
+           _promotion: dict | None = None) -> dict:
     with connect(readonly=True) as conn:
-        if get_state(conn, "final_scored") and not force:
+        if get_state(conn, "final_scored") and not force and not _promotion:
             raise RuntimeError("the test split was already scored for the frozen models; "
                                "re-freezing now would make the test result meaningless (use --force to override)")
         decision = json.loads(get_state(conn, "selection") or "null")
@@ -224,7 +225,9 @@ def freeze(active: str | None = None, shadow: str | None = None, force: bool = F
             "shadow": s_id and {"rolling_name": shadow, "model": _production_name(shadow), "run_id": s_id,
                                 "leaves": [_fingerprint(conn, r) for r in leaves(conn, s_id)]},
             "references": refs,
-            "overridden": bool(decision and (active != decision["active"] or shadow != decision["shadow"])),
+            "overridden": bool(not _promotion and decision
+                               and (active != decision["active"] or shadow != decision["shadow"])),
+            "promotion": _promotion,
             "selection_reasons": (decision or {}).get("reasons"),
         }
     with connect() as conn:
@@ -339,3 +342,79 @@ def final(df=None) -> dict:
     with connect() as conn:
         set_state(conn, "final_scored", json.dumps(out, default=float))
     return out
+
+
+# ------------------------------------------------------------------ promotion (pre-registered 2026-11-08)
+
+PROMOTE_LIVE_MIN_POSITIVES = 30
+PROMOTION_RULE = (
+    "Promote the shadow to active if (a) on the one-time test split its paired difference vs the "
+    "active model has a 90% range above zero, or, failing that, (b) on the live scorecard, with at "
+    f"least {PROMOTE_LIVE_MIN_POSITIVES} exploited CVEs in closed 30-day windows, the same paired "
+    "check passes. Recorded before the test split was scored.")
+
+
+def promotion_check(conn) -> dict:
+    """Does the frozen shadow meet the pre-registered promotion rule?"""
+    from .metrics import paired_bootstrap
+    from .. import production
+    frozen = json.loads(get_state(conn, "frozen") or "null")
+    if not frozen or not frozen.get("shadow"):
+        return {"eligible": False, "reasons": ["no frozen shadow model"], "rule": PROMOTION_RULE}
+    a, sh = frozen["active"]["run_id"], frozen["shadow"]["run_id"]
+    reasons, eligible, basis = [], False, None
+    final = json.loads(get_state(conn, "final_scored") or "null")
+    if final:
+        from .runner import vs_reference
+        vs = vs_reference(conn, sh, a, "test")
+        if vs:
+            ok = vs["range"][0] > 0
+            reasons.append(f"test split: shadow vs active {vs['diff'] * 100:+.1f} pts recall@10% "
+                           f"(90% range {vs['range'][0] * 100:+.0f} to {vs['range'][1] * 100:+.0f}): "
+                           + ("passes" if ok else "does not pass"))
+            if ok:
+                eligible, basis = True, {"split": "test", **vs}
+        else:
+            reasons.append("test split scored, but no graded test rows to compare on")
+    else:
+        reasons.append("test split not scored yet (edgewatch final)")
+    if not eligible:
+        sc = production.scorecard(conn)
+        if sc["closed_positives"] < PROMOTE_LIVE_MIN_POSITIVES:
+            reasons.append(f"live: {sc['closed_positives']} exploited CVEs in closed windows, "
+                           f"rule needs {PROMOTE_LIVE_MIN_POSITIVES}")
+        else:
+            import pandas as pd
+            from datetime import date, timedelta
+            g = pd.read_sql_query(
+                f"""SELECT cve_id, published, label_{settings.primary_window} AS label FROM labels
+                    WHERE split = 'live' AND segment = 'core' AND label_{settings.primary_window} IS NOT NULL
+                    AND published <= ?""", conn, params=(sc["closed_through"],))
+            g["published"] = pd.to_datetime(g["published"]).dt.date
+            g["week"] = [d - timedelta(days=d.weekday()) for d in g["published"]]
+
+            def scores(rid):
+                got = dict(conn.execute("SELECT cve_id, score FROM predictions WHERE run_id = ? AND split = 'live'",
+                                        (rid,)).fetchall())
+                return np.array([got.get(c) if got.get(c) is not None else -np.inf for c in g["cve_id"]], float)
+            vs = paired_bootstrap(g, scores(sh), scores(a), reps=2000)
+            ok = vs["range"][0] > 0
+            reasons.append(f"live ({sc['closed_positives']} exploited, closed through {sc['closed_through']}): "
+                           f"shadow vs active {vs['diff'] * 100:+.1f} pts (90% range {vs['range'][0] * 100:+.0f} "
+                           f"to {vs['range'][1] * 100:+.0f}): " + ("passes" if ok else "does not pass"))
+            if ok:
+                eligible, basis = True, {"split": "live", **vs}
+    return {"eligible": eligible, "basis": basis, "reasons": reasons, "rule": PROMOTION_RULE,
+            "active": frozen["active"]["model"], "shadow": frozen["shadow"]["model"]}
+
+
+def promote() -> dict:
+    """Swap active and shadow if, and only if, the pre-registered rule is met."""
+    with connect(readonly=True) as conn:
+        check = promotion_check(conn)
+    if not check["eligible"]:
+        raise RuntimeError("promotion rule not met: " + "; ".join(check["reasons"]))
+    f = freeze(check["shadow"], check["active"],
+               _promotion={"at": utcnow(), "rule": PROMOTION_RULE, "basis": check["basis"],
+                           "previous_active": check["active"]})
+    return {"check": check, "frozen": f}
