@@ -271,6 +271,11 @@ def health(conn, today: date | None = None) -> dict:
     if cov.get("live_core"):
         share = cov.get("with_snapshot", 0) / cov["live_core"]
         add("day-one snapshots", share >= 0.9, f"{share:.0%} of live core CVEs")
+    drift = epss_drift(conn, today)
+    if drift:
+        add("EPSS input stable", drift["ok"],
+            f"median EPSS of non-exploited live CVEs, last {drift['days']} days: {drift['recent']:.4f} vs "
+            f"{drift['reference']:.4f} in the test period ({drift['ratio']:.1f}x)")
     integ = json.loads(get_state(conn, "frozen_integrity") or "null")
     add("frozen weights unchanged", bool(integ and not integ["problems"]),
         (("checked " + integ["at"][:10] + ": " + ("; ".join(integ["problems"]) or "checksums match")) if integ
@@ -281,6 +286,29 @@ def health(conn, today: date | None = None) -> dict:
             "frozen": f and {"active": f["active"]["model"], "shadow": (f.get("shadow") or {}).get("model"),
                              "frozen_at": f["frozen_at"]},
             "final_scored_at": final and final["scored_at"]}
+
+
+DRIFT_DAYS, DRIFT_MAX_RATIO = 60, 3.0
+
+
+def epss_drift(conn, today: date | None = None) -> dict | None:
+    """Has EPSS's scale moved since the evaluation? (It did in June 2026: the median for
+    non-exploited edge CVEs rose ~8x and exploited ones stopped standing out, coinciding
+    with an EPSS model release.) Compares the median EPSS of non-exploited live core CVEs
+    from the last 60 days with the median over the test split."""
+    today = today or date.today()
+    w = settings.primary_window
+    q = f"""SELECT e.epss FROM labels l JOIN epss_at_publication e USING (cve_id)
+            WHERE l.segment = 'core' AND l.split = ? AND COALESCE(l.label_{w}, 0) = 0 AND e.epss IS NOT NULL"""
+    ref = [x for (x,) in conn.execute(q, ("test",))]
+    rec = [x for (x,) in conn.execute(q + " AND l.published >= ?",
+                                      ("live", (today - timedelta(days=DRIFT_DAYS)).isoformat()))]
+    if len(ref) < 20 or len(rec) < 20:
+        return None
+    a, b = float(np.median(ref)), float(np.median(rec))
+    ratio = b / a if a > 0 else float("inf")
+    return {"reference": a, "recent": b, "ratio": ratio, "days": DRIFT_DAYS,
+            "ok": 1 / DRIFT_MAX_RATIO <= ratio <= DRIFT_MAX_RATIO}
 
 
 def check_integrity() -> list[str]:

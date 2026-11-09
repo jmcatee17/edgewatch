@@ -19,6 +19,8 @@ Automatic checks (stored as `flags`, for the human spot-check to prioritise):
     wrong_kev_count    quotes a vendor KEV count that isn't in the facts
     other_cve          names a different CVE id
     names_actor        names a threat actor (not in the facts)
+    names_fix_version  puts a version number in the advice (often an affected version)
+    claims_no_fix      says the vendor has no fix (not in the facts)
     length             fewer than 2 or more than 5 sentences
 """
 from __future__ import annotations
@@ -37,7 +39,7 @@ from ..db import connect, utcnow
 os.environ.setdefault("MLX_MPI_LIBNAME", "edgewatch-no-mpi")   # see llm.py: Anaconda MPICH
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 DEFAULT_EXPLAINER = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 
 SYSTEM = (
@@ -45,6 +47,11 @@ SYSTEM = (
     "You write short, factual briefs about newly published vulnerabilities in "
     "internet-facing edge devices such as firewalls, VPN gateways and routers.")
 
+# v3 (2026-11-09): v2 fixed those, but 12 of 30 v2 briefs invented remediation: "the
+# vendor has not provided a fix", or "upgrade to 6.2.4 or above" for a bug in 6.2.4 and
+# below. A 3B model can't reliably tell affected from fixed versions, so v3 keeps version
+# numbers out of the advice altogether, and the replace/isolate advice is tied to the
+# support-status line (v2 added it to most briefs).
 # v2 (2026-11-08), from the Week 4 spot-check of 30 v1 briefs (10 inaccurate):
 # vendor history was read as this CVE's exploitation, CVSS impact letters were misread
 # (DoS described as data theft), fix versions were inferred, unsupported devices weren't
@@ -55,8 +62,8 @@ Rules:
 - Use only the facts given. Do not invent versions, patches, threat actors or other CVE numbers.
 - "Vendor background" is about OTHER vulnerabilities from the same vendor. Never say this vulnerability has been exploited or is in KEV; that is not known yet.
 - Describe the impact exactly as given under "If exploited"; do not add impacts that are not listed.
-- Mention fixed versions only if the description names them.
-- If "Support status" says the product is unsupported, advise replacing or isolating it.
+- For what to do, name the action (apply the vendor's fix, restrict access to the management interface, disable the affected feature, monitor) but never write a version number in it, and never say whether a fix exists.
+- Advise replacing or isolating the device only if a "Support status" line is given.
 - If you mention the CVSS score or the vendor background, use the exact numbers given.
 - No lists, no headings, no preamble."""
 
@@ -138,6 +145,9 @@ _CVSS_VERSION = re.compile(r"\bCVSS\s*(?:v|version\s*)?[234]\.[01]\b", re.I)
 _CVSS = re.compile(r"CVSS(?:\s*v?\d(?:\.\d)?)?[^.\d]{0,30}?(\d{1,2}\.\d)\b", re.I)
 _KEV_COUNT = re.compile(r"\b(\d+)\s+(?:earlier |previous |prior |past )?(?:KEV|known[- ]exploit)", re.I)
 _CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
+_FIX_VERSION = re.compile(r"\b(?:updat|upgrad|patch|prioriti[sz]|apply|install|move)\w*[^.]{0,60}?\b\d+\.\d+(?:\.\d+)?", re.I)
+_NO_FIX = re.compile(r"\b(?:has|have)\s+not\s+(?:yet\s+)?(?:provided|released|specified|published|issued)\b"
+                     r"|\bno (?:fix|patch|fixed version)\b|\bfixed version is not\b", re.I)
 _ACTOR = re.compile(r"\b(?:APT\s?\d+|\w+ (?:Typhoon|Panda|Bear|Spider|Kitten|Chollima|Blizzard|Sleet|Tempest)"
                     r"|Lazarus|Sandworm|Kimsuky|LockBit|Cl0p|Conti|Akira)\b")
 
@@ -164,6 +174,10 @@ def check(text: str, row) -> list[str]:
         flags.append("other_cve")
     if _ACTOR.search(text):
         flags.append("names_actor")
+    if _FIX_VERSION.search(text):
+        flags.append("names_fix_version")
+    if _NO_FIX.search(text):
+        flags.append("claims_no_fix")
     if not 2 <= sentences(text) <= 5:
         flags.append("length")
     return flags

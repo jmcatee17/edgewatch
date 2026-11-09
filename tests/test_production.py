@@ -99,3 +99,18 @@ def test_brief_scorecard_health_and_live_explanations(prod):
         h = p.health(conn, today=TODAY)
         assert h["coverage"]["scored_active"] > 0 and h["frozen"]["active"] == "epss"
     assert p.check_integrity() == []
+
+
+def test_epss_drift_check(prod):
+    p, db = prod["production"], prod["db"]
+    with db.connect() as conn:
+        rows = [(f"CVE-T-{i}", "2026-01-10", "test", 0.0004) for i in range(40)] + \
+               [(f"CVE-L-{i}", "2026-08-10", "live", 0.0035) for i in range(40)]
+        for cid, pub, split, e in rows:
+            conn.execute("INSERT INTO labels (cve_id, published, is_edge, label_30, split, segment, built_at) "
+                         "VALUES (?,?,1,0,?, 'core', 'x')", (cid, pub, split))
+            conn.execute("INSERT INTO epss_at_publication (cve_id, score_date, epss, percentile, model_version, fetched_at) "
+                         "VALUES (?,?,?,0.5,'v4','x')", (cid, pub, e))
+        d = p.epss_drift(conn, today=TODAY)
+        assert not d["ok"] and round(d["ratio"], 1) == 8.8
+        assert any(c["check"] == "EPSS input stable" and not c["ok"] for c in p.health(conn, today=TODAY)["checks"])

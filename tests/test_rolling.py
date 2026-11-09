@@ -252,7 +252,7 @@ def test_promotion_only_when_pre_registered_rule_is_met(env):
 def test_prompt_v2_fact_sheet_fixes_the_spot_check_errors():
     """v1 misread CVSS letters, vendor history and support notes; v2 states them in words."""
     from edgewatch.modeling.explain import PROMPT_VERSION, facts, impact_words
-    assert PROMPT_VERSION == "2"
+    assert PROMPT_VERSION == "3"
     dos = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
     assert impact_words(dos) == "service disruption (high) only"
     assert impact_words("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H").count("(high)") == 3
@@ -270,3 +270,16 @@ def test_prompt_v2_fact_sheet_fixes_the_spot_check_errors():
     f5 = {**row, "description": "Note: Software versions which have reached End of Technical Support (EoTS) are not evaluated"}
     assert "Support status" not in facts(f5)                    # v1 misread this note
     assert "Severity: no CVSS score on day one" in facts({**row, "cvss_day1": None})
+
+
+def test_v3_checks_catch_invented_remediation():
+    """From the v2 spot-check: advice naming affected versions, or claiming there's no fix."""
+    from edgewatch.modeling.explain import check
+    row = {"cve_id": "CVE-2020-29010", "cvss_day1": 5.0, "vendor_prior_kev": 16, "vendor_prior_kev_365d": 3}
+    base = "FortiOS lets an authenticated user read VPN logs from other VDOMs. It needs a login. "
+    assert check(base + "Restrict CLI access and apply the vendor's fix.", row) == []
+    assert "names_fix_version" in check(base + "Defenders should apply FortiOS version 6.2.4 or above.", row)
+    assert "names_fix_version" in check(base + "Update to a fixed version, such as 16.1.5.", row)
+    assert "claims_no_fix" in check(base + "Cisco has not provided a fixed version for this vulnerability.", row)
+    # describing the affected range is fine
+    assert check(base + "It affects versions 6.2.4 and below. Restrict CLI access.", row) == []
