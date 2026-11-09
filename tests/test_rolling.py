@@ -247,3 +247,26 @@ def test_promotion_only_when_pre_registered_rule_is_met(env):
     out = sel.promote()
     assert out["frozen"]["active"]["model"] == "epss" and out["frozen"]["shadow"]["model"] == "cvss"
     assert out["frozen"]["promotion"]["previous_active"] == "cvss"
+
+
+def test_prompt_v2_fact_sheet_fixes_the_spot_check_errors():
+    """v1 misread CVSS letters, vendor history and support notes; v2 states them in words."""
+    from edgewatch.modeling.explain import PROMPT_VERSION, facts, impact_words
+    assert PROMPT_VERSION == "2"
+    dos = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+    assert impact_words(dos) == "service disruption (high) only"
+    assert impact_words("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H").count("(high)") == 3
+    row = {"cve_id": "CVE-2025-20162", "published": "2025-05-07", "edge_vendor": "Cisco", "product": "ios_xe",
+           "edge_category": "router", "cvss_day1": 8.6, "cvss_version": "3.1", "cvss_vector": dos,
+           "cwe_ids": ["CWE-400"], "vendor_prior_kev": 76, "vendor_prior_kev_365d": 5, "reference_urls": [],
+           "description": "A vulnerability in the DHCP snooping feature could cause a denial of service."}
+    f = facts(row)
+    assert "If exploited: service disruption (high) only" in f
+    assert "Attack requirements: over the network, no login needed, no user interaction" in f
+    assert "Vendor background (other vulnerabilities, not this one): 76 of this vendor's earlier" in f
+    assert "Support status" not in f
+    zyxel = {**row, "description": "**UNSUPPORTED WHEN ASSIGNED** Insecure default credentials ..."}
+    assert "Support status: the description says this product is no longer supported" in facts(zyxel)
+    f5 = {**row, "description": "Note: Software versions which have reached End of Technical Support (EoTS) are not evaluated"}
+    assert "Support status" not in facts(f5)                    # v1 misread this note
+    assert "Severity: no CVSS score on day one" in facts({**row, "cvss_day1": None})

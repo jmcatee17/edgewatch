@@ -33,12 +33,11 @@ import numpy as np
 import pandas as pd
 
 from ..db import connect, utcnow
-from .text import build_text
 
 os.environ.setdefault("MLX_MPI_LIBNAME", "edgewatch-no-mpi")   # see llm.py: Anaconda MPICH
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 DEFAULT_EXPLAINER = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 
 SYSTEM = (
@@ -46,18 +45,72 @@ SYSTEM = (
     "You write short, factual briefs about newly published vulnerabilities in "
     "internet-facing edge devices such as firewalls, VPN gateways and routers.")
 
+# v2 (2026-11-08), from the Week 4 spot-check of 30 v1 briefs (10 inaccurate):
+# vendor history was read as this CVE's exploitation, CVSS impact letters were misread
+# (DoS described as data theft), fix versions were inferred, unsupported devices weren't
+# called out. v2 states those facts in words and labels the vendor history explicitly.
 INSTRUCTIONS = """Write a brief of 3 to 4 sentences, in plain prose, about the vulnerability above.
-Cover: what device is affected and why its exposure matters; what about the flaw (attack vector, privileges, impact, weakness) would or would not attract attackers; and what a defender should do now.
+Cover: what device is affected and why its exposure matters; what about the flaw would or would not attract attackers; and what a defender should do now.
 Rules:
 - Use only the facts given. Do not invent versions, patches, threat actors or other CVE numbers.
-- Do not say the vulnerability is exploited or listed in KEV; that is not known yet.
-- If you mention the CVSS score or the vendor's KEV history, use the exact numbers given.
+- "Vendor background" is about OTHER vulnerabilities from the same vendor. Never say this vulnerability has been exploited or is in KEV; that is not known yet.
+- Describe the impact exactly as given under "If exploited"; do not add impacts that are not listed.
+- Mention fixed versions only if the description names them.
+- If "Support status" says the product is unsupported, advise replacing or isolating it.
+- If you mention the CVSS score or the vendor background, use the exact numbers given.
 - No lists, no headings, no preamble."""
+
+_PR = {"N": "no login needed", "L": "a low-privileged login", "H": "an administrator login"}
+_AV = {"N": "over the network", "A": "from the adjacent network", "L": "with local access to the device",
+       "P": "with physical access"}
+_UNSUPPORTED = re.compile(r"UNSUPPORTED WHEN ASSIGNED|no longer (?:supported|maintained)|end[- ]of[- ]life"
+                          r"(?! \(?EoTS)|reached end of (?:life|support)(?! .{0,40}not evaluated)", re.I)
+
+
+def impact_words(vector) -> str:
+    """CVSS C/I/A letters as a phrase, e.g. 'service disruption only (availability)'."""
+    from .cvss import parse_vector
+    m = parse_vector(vector)
+    if not all(k in m for k in ("C", "I", "A")):
+        return "not stated on day one"
+    names = {"C": "information disclosure", "I": "data or system modification", "A": "service disruption"}
+    hit = [(k, m[k]) for k in ("C", "I", "A") if m[k] in ("H", "L")]
+    if not hit:
+        return "no confidentiality, integrity or availability impact stated"
+    parts = [f"{names[k]} ({'high' if v == 'H' else 'low'})" for k, v in hit]
+    return parts[0] + " only" if len(parts) == 1 else ", ".join(parts)
 
 
 def facts(row, rank_pct: float | None = None, graded_n: int | None = None) -> str:
+    from .cvss import parse_vector
+    from .text import CATEGORY, CWE_NAMES, _domains, _trim
     get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
-    lines = [f"CVE: {get('cve_id')}  (published {get('published')})", build_text(row, max_desc_chars=1500)]
+    m = parse_vector(get("cvss_vector"))
+    score = get("cvss_day1")
+    has_score = score is not None and not (isinstance(score, float) and np.isnan(score))
+    device = CATEGORY.get(get("edge_category") or "", "edge device")
+    cwes = [c for c in (get("cwe_ids") or []) if str(c).startswith("CWE-")]
+    desc = (get("description") or "").strip()
+    prior, recent = int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)
+    lines = [
+        f"CVE: {get('cve_id')}  (published {get('published')})",
+        f"Affected: {get('edge_vendor') or get('vendor') or 'unknown vendor'} {get('product') or ''} ({device})".replace("  ", " "),
+        ("Severity: CVSS " + (f"{get('cvss_version') or ''} " if get('cvss_version') else "")
+         + f"{float(score):.1f}") if has_score else "Severity: no CVSS score on day one",
+        ("Attack requirements: " + ", ".join(x for x in (
+            _AV.get(m.get("AV"), ""), _PR.get(m.get("PR"), ""),
+            "high attack complexity" if m.get("AC") == "H" else "",
+            "a user must take an action" if m.get("UI") == "R" else "no user interaction") if x))
+        if m else "Attack requirements: not stated on day one",
+        f"If exploited: {impact_words(get('cvss_vector'))}",
+        "Weakness: " + ("; ".join(f"{c} {CWE_NAMES.get(c, '')}".strip() for c in cwes[:3]) or "not stated"),
+        ("Vendor background (other vulnerabilities, not this one): "
+         + (f"{prior} of this vendor's earlier vulnerabilities are in CISA KEV, {recent} added in the past year"
+            if prior else "none of this vendor's earlier vulnerabilities are in CISA KEV")),
+    ]
+    if _UNSUPPORTED.search(desc):
+        lines.append("Support status: the description says this product is no longer supported by the vendor")
+    lines += [f"References: {_domains(get('reference_urls'))}", f"Description: {_trim(desc, 1500)}"]
     epss = get("epss")
     if epss is not None and not (isinstance(epss, float) and np.isnan(epss)):
         lines.append(f"EPSS at publication: {float(epss):.3f} (estimated probability of exploitation "

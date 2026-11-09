@@ -166,9 +166,10 @@ def brief(conn, days: int = 14, today: date | None = None) -> dict:
             "score": f"{role}_score", "pct": f"{role}_pct", "flagged": f"{role}_flagged"})
         base = base.merge(g, on="cve_id", how="left")
     ex = pd.read_sql_query(
-        "SELECT cve_id, text AS brief, flags AS brief_flags FROM explanations WHERE run_id = ? AND split = 'live'",
-        conn, params=(r["active"],))
-    ex = ex.sort_values("cve_id").drop_duplicates("cve_id", keep="last")
+        "SELECT cve_id, text AS brief, flags AS brief_flags, prompt_version FROM explanations "
+        "WHERE run_id = ? AND split = 'live'", conn, params=(r["active"],))
+    ex["v"] = pd.to_numeric(ex["prompt_version"], errors="coerce")   # newest prompt wins
+    ex = ex.sort_values(["cve_id", "v"]).drop_duplicates("cve_id", keep="last").drop(columns=["v", "prompt_version"])
     base = base.merge(ex, on="cve_id", how="left")
     base = base.sort_values(["active_pct", "published"], ascending=[False, False], na_position="last")
     rows = []
