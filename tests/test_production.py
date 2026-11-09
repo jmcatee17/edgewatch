@@ -91,6 +91,10 @@ def test_brief_scorecard_health_and_live_explanations(prod):
         sc = p.scorecard(conn, today=TODAY)
         act = next(r for r in sc["rows"] if r["role"] == "active")
         assert sc["closed"] > 0 and act["recall_at_10pct"] is not None
+        # only windows that ended by the last KEV refresh count, exploited or not
+        assert sc["closed_through"] == (TODAY - timedelta(days=30)).isoformat()
+        assert sc["closed"] == sum(1 for r in prod["df"].itertuples() if r.split == "live"
+                                   and not np.isnan(r.label) and r.published <= TODAY - timedelta(days=30))
         assert act["flagged_in_kev"]                    # flagged CVEs that KEV has listed since
         h = p.health(conn, today=TODAY)
         assert h["coverage"]["scored_active"] > 0 and h["frozen"]["active"] == "epss"

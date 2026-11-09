@@ -144,6 +144,12 @@ def _ensure_run(conn_ro, name: str) -> int:
     rid = _latest_run(conn_ro, prod)
     if rid:
         return rid
+    from .baselines import BASELINES
+    if name in BASELINES:   # cheap, deterministic: train it on the full train split now
+        from .runner import fit_and_register, load_dataset
+        log.info("no production run for %s yet: training it on the train split", name)
+        df, info = load_dataset()
+        return fit_and_register(BASELINES[name](), df, info)["run_id"]
     if name in COMBOS:
         from .ensemble import EnsembleModel
         from .runner import fit_and_register, load_dataset

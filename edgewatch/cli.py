@@ -310,13 +310,18 @@ def _explain(args) -> None:
 
 def _live(args) -> None:
     from . import production
-    if args.action == "score":
-        counts = production.score_live()
-        print("scored:", ", ".join(f"run #{k}: {v}" for k, v in counts.items()) or "nothing new")
-        problems = production.check_integrity()
-        print("frozen weights:", "; ".join(problems) if problems else "checksums match")
+    from . import pipeline
+    if args.action == "score":   # same step the daily job runs, so System health sees it
+        n = pipeline.step_score_live()
+        with connect(readonly=True) as conn:
+            from .db import get_state
+            import json
+            st = json.loads(get_state(conn, "live_scored") or "{}")
+            integ = json.loads(get_state(conn, "frozen_integrity") or "{}")
+        print(f"scored {n} new predictions:", ", ".join(f"run #{k}: {v}" for k, v in st.get("scored", {}).items()))
+        print("frozen weights:", "; ".join(integ.get("problems") or []) or "checksums match")
     elif args.action == "explain":
-        print(f"{production.explain_live()} new briefs")
+        print(f"{pipeline.step_explain_live()} new briefs")
     else:
         with connect(readonly=True) as conn:
             sc = production.scorecard(conn)

@@ -204,3 +204,20 @@ def test_explain_run_stores_briefs_and_review_sheet(env):
     s = explain.review_sheet(rid, "val", env["tmp"] / "review.csv", df=val)
     sheet = pd.read_csv(env["tmp"] / "review.csv")
     assert s["rows"] == len(out) and "REVIEW_useful (1-5)" in sheet.columns and "HINDSIGHT_exploited_30d" in sheet.columns
+
+
+def test_freeze_trains_a_missing_candidate_run(env, monkeypatch):
+    """Selecting lr-small without having run `evaluate` must not fail at freeze time."""
+    sel, runner = env["selection"], env["runner"]
+    df = _df()
+    _register(runner, "epss", "baseline", df, {"val": lambda p: p["epss"].to_numpy(float)})
+    trained = []
+
+    def fake_fit_and_register(model, frame, info, final=False):
+        trained.append(model.name)
+        return {"run_id": _register(runner, model.name, model.family, df,
+                                    {"val": lambda p: p["epss"].to_numpy(float)})}
+    monkeypatch.setattr(runner, "fit_and_register", fake_fit_and_register)
+    monkeypatch.setattr(runner, "load_dataset", lambda: (df, {}))
+    f = sel.freeze("epss", "lr-small")
+    assert trained == ["lr-small"] and f["shadow"]["model"] == "lr-small"

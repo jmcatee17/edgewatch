@@ -14,6 +14,8 @@ Scoring rules:
   the model said on day one.
 * EPSS-based scores wait up to 7 days for EPSS's first score, the same window
   the evaluation used. After that a missing EPSS is stored as unscored.
+* The live scorecard counts a CVE only once its 30-day window ended before the last
+  KEV refresh, so recent CVEs don't enter early just because they were exploited.
 * "Flagged" = in the top 10% of live core edge CVEs scored by the same model in the
   trailing 180 days. That's the same review budget as the evaluation, applied to a
   rolling window instead of a half-year.
@@ -195,7 +197,13 @@ def scorecard(conn, today: date | None = None) -> dict:
     lab["published"] = pd.to_datetime(lab["published"]).dt.date
     lab["week"] = [d - timedelta(days=d.weekday()) for d in lab["published"]]
     lab["segment"] = "core"
-    closed = lab[lab["label"].notna()].reset_index(drop=True)
+    # A window is closed only if it ended before the last KEV refresh. (A label of 1 is
+    # set as soon as KEV lists a CVE, so "label known" alone would admit recent CVEs only
+    # when they're exploited and inflate the live base rate.)
+    kev_at = conn.execute("SELECT MAX(finished_at) FROM pipeline_runs WHERE job = 'kev' AND status = 'ok'").fetchone()[0]
+    ref = min(date.fromisoformat(kev_at[:10]), today) if kev_at else today
+    cutoff = ref - timedelta(days=w)
+    closed = lab[lab["label"].notna() & (lab["published"] <= cutoff)].reset_index(drop=True)
     names = {rid: conn.execute("SELECT model FROM model_runs WHERE run_id = ?", (rid,)).fetchone()[0]
              for rid in r.values()}
     out = []
@@ -216,7 +224,8 @@ def scorecard(conn, today: date | None = None) -> dict:
         row["flagged_in_kev"] = sorted(hits)
         out.append(row)
     return {"rows": out, "closed": int(len(closed)), "closed_positives": int(closed["label"].sum()),
-            "open": int(lab["label"].isna().sum()), "window": w}
+            "open": int(len(lab) - len(closed)), "window": w, "closed_through": cutoff.isoformat(),
+            "kev_refreshed": ref.isoformat()}
 
 
 def health(conn, today: date | None = None) -> dict:

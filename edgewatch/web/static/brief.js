@@ -63,7 +63,7 @@
     const act = (s.rows || []).find((r) => r.role === "active");
     set("k-live", act && act.recall_at_10pct != null ? pct(act.recall_at_10pct) : "–");
     set("k-live-note", s.closed ? `${s.closed_positives} exploited of ${s.closed} closed · ${s.open} still open` : "no 30-day window has closed yet");
-    set("s-hint", `${s.closed || 0} live CVEs with a closed ${s.window || 30}-day window · ${s.open || 0} open`);
+    set("s-hint", `${s.closed || 0} live CVEs whose ${s.window || 30}-day window closed by ${esc(s.closed_through || "–")} (KEV refreshed ${esc(s.kev_refreshed || "–")}) · ${s.open || 0} open`);
     const rows = (s.rows || []).map((r) => `<tr>
       <td><span class="strong">${esc(r.role)}</span></td><td>${esc(r.model)} <span style="color:var(--text-3)">#${r.run_id}</span></td>
       <td class="num">${r.scored}</td><td class="num"><span class="strong">${pct(r.recall_at_10pct)}</span>${r.ci ? ` <span style="color:var(--text-3)">(${pct(r.ci[0])}–${pct(r.ci[1])})</span>` : ""}</td>
