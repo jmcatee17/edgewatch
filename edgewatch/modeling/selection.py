@@ -418,3 +418,26 @@ def promote() -> dict:
                _promotion={"at": utcnow(), "rule": PROMOTION_RULE, "basis": check["basis"],
                            "previous_active": check["active"]})
     return {"check": check, "frozen": f}
+
+
+def promote_exception(reason: str) -> dict:
+    """Swap active and shadow OUTSIDE the pre-registered rule, as a documented exception.
+
+    For when the active model's evaluation no longer applies (e.g. its input changed after
+    freezing). Records the reason and the evidence at the time: the rule check, the live
+    scorecard, the EPSS drift check and the test result. Weights are not retrained."""
+    from .. import production
+    if not reason or len(reason.strip()) < 20:
+        raise RuntimeError("an exception needs a written reason (at least a sentence)")
+    with connect(readonly=True) as conn:
+        check = promotion_check(conn)
+        if not check.get("shadow") or check["shadow"] == check.get("active"):
+            raise RuntimeError("no distinct frozen shadow to promote")
+        evidence = {"rule_check": check["reasons"], "scorecard": production.scorecard(conn),
+                    "epss_drift": production.epss_drift(conn),
+                    "test": json.loads(get_state(conn, "final_scored") or "null")}
+    f = freeze(check["shadow"], check["active"],
+               _promotion={"at": utcnow(), "type": "exception", "reason": reason.strip(),
+                           "rule": PROMOTION_RULE, "rule_met": check["eligible"],
+                           "previous_active": check["active"], "evidence": evidence})
+    return {"check": check, "frozen": f}

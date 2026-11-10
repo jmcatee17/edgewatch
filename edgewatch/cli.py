@@ -335,7 +335,21 @@ def _live(args) -> None:
 
 
 def _promote(args) -> None:
-    from .modeling.selection import promote, promotion_check
+    from .modeling.selection import promote, promote_exception, promotion_check
+    if args.exception:
+        if not args.yes:
+            print("A documented exception promotes the shadow outside the pre-registered rule.")
+            print(f"  reason: {args.exception}")
+            print("Re-run with --yes to record it and swap active and shadow.")
+            return
+        out = promote_exception(args.exception)
+        f = out["frozen"]
+        print(f"EXCEPTION recorded. Active is now {f['active']['model']} (run #{f['active']['run_id']}); "
+              f"shadow {f['shadow']['model']} (run #{f['shadow']['run_id']}).")
+        print(f"  reason: {f['promotion']['reason']}")
+        print("  The rule check, live scorecard, EPSS drift and test result at this moment are stored with it.")
+        print("Next: edgewatch live score && edgewatch live explain")
+        return
     with connect(readonly=True) as conn:
         c = promotion_check(conn)
     print(f"PROMOTION CHECK: shadow {c.get('shadow')} vs active {c.get('active')}")
@@ -441,6 +455,8 @@ def main(argv: list[str] | None = None) -> None:
     lv.add_argument("action", choices=["score", "explain", "scorecard"])
     pr = sub.add_parser("promote", help="check the pre-registered rule for making the shadow the active model")
     pr.add_argument("--yes", action="store_true", help="swap active and shadow if the rule is met")
+    pr.add_argument("--exception", metavar="REASON",
+                    help="promote OUTSIDE the rule as a documented exception, with this written reason (needs --yes)")
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")

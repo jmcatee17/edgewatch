@@ -147,7 +147,7 @@ _KEV_COUNT = re.compile(r"\b(\d+)\s+(?:earlier |previous |prior |past )?(?:KEV|k
 _CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
 _FIX_VERSION = re.compile(r"\b(?:updat|upgrad|patch|prioriti[sz]|apply|install|move)\w*[^.]{0,60}?\b\d+\.\d+(?:\.\d+)?", re.I)
 _NO_FIX = re.compile(r"\b(?:has|have)\s+not\s+(?:yet\s+)?(?:provided|released|specified|published|issued)\b"
-                     r"|\bno (?:fix|patch|fixed version)\b|\bfixed version is not\b", re.I)
+                     r"|(?<!\bif )\bno (?:fix|patch|fixed version)\b|\bfixed version is not\b", re.I)
 _ACTOR = re.compile(r"\b(?:APT\s?\d+|\w+ (?:Typhoon|Panda|Bear|Spider|Kitten|Chollima|Blizzard|Sleet|Tempest)"
                     r"|Lazarus|Sandworm|Kimsuky|LockBit|Cl0p|Conti|Akira)\b")
 

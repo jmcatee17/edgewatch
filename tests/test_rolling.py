@@ -281,5 +281,24 @@ def test_v3_checks_catch_invented_remediation():
     assert "names_fix_version" in check(base + "Defenders should apply FortiOS version 6.2.4 or above.", row)
     assert "names_fix_version" in check(base + "Update to a fixed version, such as 16.1.5.", row)
     assert "claims_no_fix" in check(base + "Cisco has not provided a fixed version for this vulnerability.", row)
+    assert check(base + "Apply the vendor's fix. If no fix is available, restrict CLI access.", row) == []
     # describing the affected range is fine
     assert check(base + "It affects versions 6.2.4 and below. Restrict CLI access.", row) == []
+
+
+def test_documented_exception_promotes_and_records_evidence(env):
+    sel, runner = env["selection"], env["runner"]
+    df = _df()
+    _register(runner, "cvss", "baseline", df, {"val": lambda p: p["cvss_day1"].to_numpy(float)})
+    _register(runner, "epss", "baseline", df, {"val": lambda p: p["epss"].to_numpy(float)})
+    sel.freeze("epss", "cvss")
+    sel.final(df=df)
+    with pytest.raises(RuntimeError, match="written reason"):
+        sel.promote_exception("because")
+    out = sel.promote_exception("EPSS changed its scale after the freeze, so its evaluation no longer applies.")
+    f = out["frozen"]
+    assert f["active"]["model"] == "cvss" and f["shadow"]["model"] == "epss"
+    assert f["promotion"]["type"] == "exception" and f["promotion"]["rule_met"] is False
+    assert {"rule_check", "scorecard", "epss_drift", "test"} <= set(f["promotion"]["evidence"])
+    with env["db"].connect() as conn:
+        assert json.loads(env["db"].get_state(conn, "final_scored"))     # test result kept
