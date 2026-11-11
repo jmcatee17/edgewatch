@@ -56,5 +56,13 @@ class Settings:
     val_end: date = _date("EDGEWATCH_VAL_END", "2025-06-30")
     test_end: date = _date("EDGEWATCH_TEST_END", "2026-06-30")
 
+    # Ask EdgeWatch (Part 2 chat assistant). The key itself is read by the OpenAI SDK.
+    chat_model: str = os.environ.get("EDGEWATCH_CHAT_MODEL", "gpt-6-luna")
+    chat_model_escalation: str = os.environ.get("EDGEWATCH_CHAT_MODEL_ESCALATION", "gpt-6.1-sol")
+    chat_max_turns: int = int(os.environ.get("EDGEWATCH_CHAT_MAX_TURNS", "8"))
+    chat_daily_usd_cap: float = float(os.environ.get("EDGEWATCH_CHAT_DAILY_USD_CAP", "5"))
+    embed_model: str = os.environ.get("EDGEWATCH_EMBED_MODEL", "thenlper/gte-large")
+    advisory_delay_s: float = float(os.environ.get("EDGEWATCH_ADVISORY_DELAY_S", "2"))
+
 
 settings = Settings()

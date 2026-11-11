@@ -177,6 +177,66 @@ CREATE TABLE IF NOT EXISTS explanations (
     PRIMARY KEY (cve_id, run_id, prompt_version)
 );
 
+-- Ask EdgeWatch: vendor advisory pages fetched for core CVEs (sources/advisories.py).
+CREATE TABLE IF NOT EXISTS advisories (
+    url         TEXT PRIMARY KEY,
+    domain      TEXT NOT NULL,
+    cve_ids     TEXT NOT NULL,                  -- JSON list of CVEs whose references name it
+    vendor      TEXT,
+    status      TEXT NOT NULL,                  -- ok | http_<code> | robots | empty | error
+    title       TEXT,
+    text        TEXT,
+    method      TEXT,                           -- http | browser
+    fetched_at  TEXT NOT NULL
+);
+
+-- Retrieval index (chat/rag.py): one row per chunk, plus an FTS5 mirror and vectors.
+CREATE TABLE IF NOT EXISTS rag_chunks (
+    chunk_id    TEXT PRIMARY KEY,               -- <source_type>:<key>:<n>
+    source_type TEXT NOT NULL,                  -- cve | kev | brief | doc | advisory
+    source_key  TEXT NOT NULL,                  -- CVE id, doc path or advisory URL
+    cve_ids     TEXT,                           -- JSON list
+    vendor      TEXT,
+    title       TEXT,
+    url         TEXT,
+    text        TEXT NOT NULL,
+    first_seen  TEXT,                           -- when this text became knowable
+    embedding   BLOB,                           -- float32, L2-normalised
+    built_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rag_type ON rag_chunks(source_type);
+CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5(chunk_id UNINDEXED, title, text, tokenize='porter unicode61');
+
+-- Every chat turn, with the tools it called and the grounding result.
+CREATE TABLE IF NOT EXISTS chat_turns (
+    turn_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id    TEXT,
+    question     TEXT NOT NULL,
+    answer       TEXT,
+    model        TEXT,
+    tool_calls   TEXT,                          -- JSON [{name, args}]
+    grounding    TEXT,                          -- JSON {ok, problems, rewritten}
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cost_usd     REAL,
+    seconds      REAL,
+    created_at   TEXT NOT NULL
+);
+
+-- ChatKit threads and items (chat/server.py), stored as JSON.
+CREATE TABLE IF NOT EXISTS chatkit_threads (
+    thread_id  TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    data       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chatkit_items (
+    item_id    TEXT PRIMARY KEY,
+    thread_id  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_chatkit_items ON chatkit_items(thread_id, created_at);
+
 CREATE TABLE IF NOT EXISTS pipeline_state (
     key   TEXT PRIMARY KEY,
     value TEXT

@@ -261,6 +261,12 @@ SQLite at `data/edgewatch.db`, opened through `db.connect()`:
 | `nvd_backfill_through` | backfill | Resume point for an interrupted backfill |
 | `nvd_last_mod` | backfill, update | Start of the next incremental update window |
 | `labels_version` | `build_labels` | Version of the label logic that built the current `labels` table |
+| `rag_index` | `rag build` | When the retrieval index was built, embedding model, chunk counts |
+| `chat_eval` | `chat-eval run` | Evaluation reports by split, ablation and model |
+
+Part 2 tables: `advisories` (fetched vendor pages, by URL), `rag_chunks` + `rag_fts`
+(FTS5 mirror) for retrieval, `chat_turns` (every answer with tool calls, grounding and
+cost), `chatkit_threads` / `chatkit_items` (the chat panel's threads, as JSON).
 
 ### 6.2 Migrations
 
@@ -994,6 +1000,11 @@ shows test only after a `--final` run.
 | `final` | | Score the test split once |
 | `explain` | `--model --split --budget --cves --llm --redo --show --review CSV` | Briefs with base Llama; spot-check sheet |
 | `live` | `score`, `explain`, `scorecard` | Week 5: frozen models on live CVEs |
+| `promote` | `--yes --exception REASON` | Pre-registered promotion rule, or a documented exception |
+| `chat` | `QUESTION --model --show-tools --check` | Part 2: ask the assistant from the terminal |
+| `advisories` | `fetch\|status --limit --vendor --retry --no-browser` | Part 2: fetch vendor advisory pages |
+| `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
+| `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1100,9 +1111,67 @@ then `edgewatch labels`, and check tagger recall on the dashboard.
   failing jobs, snapshot coverage, and `frozen_integrity` (weight checksums, re-verified by
   every `score_live`; a mismatch fails the job).
 
-## 20. Known limitations and roadmap
+## 20. Ask EdgeWatch (`chat/`, Part 2)
+
+A question-answering assistant over EdgeWatch's own data. Design rule: the model never
+answers from memory about a CVE, a score or a result; it calls tools, and its answer is
+checked against what the tools returned.
+
+**Flow of one turn.** Browser (OpenAI ChatKit web component, `/ask`) → `POST /chatkit`
+(`chat/server.py`, a `ChatKitServer` with threads stored in `chatkit_threads` /
+`chatkit_items`) → `agent.aask` → OpenAI Agents SDK `Runner.run` with the eight tools →
+grounding check → (one rewrite on the escalation model if it fails) → links → the assistant
+message. Progress events ("Looking up CVE-…") stream while tools run. Every turn is logged
+to `chat_turns` with its tool calls, grounding result, tokens and cost.
+
+**Tools (`chat/tools.py`).** Read-only, JSON results capped at 50 rows and 12k characters.
+Day-one facts and hindsight are separate fields (`day_one`, `hindsight`), and the
+instructions require hindsight to be labelled. `explain_score` refits lr-small on the
+train split (deterministic, ~3 s, cached) and reports each feature's log-odds
+contribution relative to the average core edge CVE in training, so features every edge
+CVE shares explain nothing. Its probability matches the stored live score exactly.
+
+**Retrieval (`chat/rag.py`).** Chunks of about 1,200 characters from five sources: CVE
+day-one descriptions (3,051 core CVEs), KEV entries (~1,800), briefs, README and this
+document by section, and vendor advisories. Two retrievers, merged by reciprocal-rank
+fusion (k = 60): SQLite FTS5 BM25 (exact product names and ids) and dense vectors from a
+local embedding model (`thenlper/gte-large`, 1,024 dimensions, on the Mac's GPU; vectors
+are float32 blobs in `rag_chunks`, searched by brute-force dot product). Without the
+embedding model, search is BM25 only. Each chunk has `first_seen` (publication, KEV or
+fetch date); `search(as_of=...)` drops later text. Rebuilds re-embed only changed chunks.
+
+**Advisories (`sources/advisories.py`).** Vendor-owned pages named in core CVEs'
+references (≈2,300 URLs; Juniper, Cisco, Fortinet and F5 are most of them); CISA, NVD,
+GitHub and third-party write-ups are excluded. robots.txt is honoured, requests to a domain
+are spaced, text is extracted with trafilatura, and JavaScript-rendered portals fall back to
+headless Chromium. Order: live CVEs first, then CVEs that reached KEV, newest first.
+Advisory text is retrieval material only, never a model feature (it is published after the
+CVE and edited later).
+
+**Grounding (`chat/grounding.py`).** Regex checks, deliberately conservative:
+`unknown_cve` (an id no tool returned), `unsupported_number` (a percentage or probability
+found in no tool output, within rounding), `kev_contradiction` (KEV claims that disagree
+with `get_cve`), `bad_citation` (a `[doc:id]` that `search_docs` did not return),
+`no_lookup` (specific facts with no tool call), `uncited_passages`. Passage text is quoted
+third-party data; the instructions tell the model to ignore instructions inside it.
+
+**Cost control.** Default model `gpt-6-luna` ($0.10 / $0.50 per million tokens), the
+rewrite on `gpt-6.1-sol`; a daily cap (`EDGEWATCH_CHAT_DAILY_USD_CAP`, $5) is checked
+against `chat_turns` before each turn. Only public vulnerability data leaves the machine.
+
+**Evaluation (`chat/evalset.py`).** 60 questions generated from the database with a fixed
+seed, 10 in each of six categories (CVE facts, KEV hindsight, score explanations, vendor
+counts, lists, methods/out-of-scope); 20 are held out for the final report. A question
+passes when the expected tool was called, the expected facts appear, the grounding check
+passed, and (where required) a passage is cited or the request is declined. Ablations:
+`no_rag` (without `search_docs`) and `no_rewrite`.
+
+## 21. Known limitations and roadmap
 
 **Limitations**
+- **The chat assistant's checks are regexes.** They catch invented CVE ids, figures,
+  KEV claims and citations, not a wrong reading of a correct figure; the evaluation
+  set measures the rest.
 - **Small evaluation sets:** 14 exploited core edge CVEs in validation and 25 in
   test. Differences under ~15 points are within noise; always read the ranges.
 - **Two text sources in training:** training mixes NVD day-one history (post-Nov
@@ -1124,3 +1193,5 @@ then `edgewatch labels`, and check tagger recall on the dashboard.
 - **Week 5:** production scoring with `active_model` and `shadow_model`, the
   Today's brief, CVE detail and System health pages, live outcome resolution,
   and the write-up.
+- **Part 2:** Ask EdgeWatch (section 20): run the evaluation with and without
+  retrieval, review failures, and report the held-out result.

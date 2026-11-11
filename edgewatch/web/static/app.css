@@ -234,3 +234,18 @@ footer a { color: var(--text-2); }
 .rule-mark.ok { color: var(--good); } .rule-mark.no { color: var(--crit); }
 .vs { font-family: var(--mono); color: var(--text); }
 .vs.ok { color: var(--good); } .vs.no { color: var(--crit); }
+
+/* ------------------------------------------------------------ Ask EdgeWatch */
+.ask-panel { min-height: 0; }
+#chat-wrap { height: calc(100vh - 190px); min-height: 520px; display: flex; flex-direction: column; }
+#chat-wrap openai-chatkit { flex: 1; display: block; width: 100%; height: 100%; }
+.ask-notes p { margin: 0 0 12px; font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
+.ask-notes b { color: var(--text); font-weight: 600; }
+.passage { white-space: pre-wrap; font-size: 13px; line-height: 1.6; color: var(--text); max-width: 900px; }
+.ask-fab {
+  position: fixed; right: 18px; bottom: 18px; z-index: 20; padding: 9px 14px; border-radius: 18px;
+  background: var(--accent); color: #fff; font: 600 12px/1 var(--font); text-decoration: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.ask-fab:hover { filter: brightness(1.1); }
+@media (max-width: 560px) { #chat-wrap { height: calc(100vh - 150px); } .ask-fab { right: 12px; bottom: 12px; } }

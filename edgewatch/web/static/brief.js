@@ -21,7 +21,7 @@
       : flagged ? `<div style="color:var(--text-3);margin-top:4px">Brief pending (written by the daily job on the Mac).</div>` : "";
     return `<tr${flagged ? "" : ' style="opacity:.78"'}>
       <td class="num" style="vertical-align:top">${i + 1}</td>
-      <td style="vertical-align:top;white-space:nowrap"><a class="mono" href="https://nvd.nist.gov/vuln/detail/${esc(r.cve_id)}" target="_blank" rel="noopener">${esc(r.cve_id)}</a>
+      <td style="vertical-align:top;white-space:nowrap"><a class="mono" href="/cve/${esc(r.cve_id)}">${esc(r.cve_id)}</a>
         <div style="color:var(--text-3);font-size:11px">${esc(r.published)}</div></td>
       <td style="vertical-align:top"><span class="strong">${esc(r.edge_vendor || "")}</span> <span style="color:var(--text-3)">${esc(r.product || "")}</span>
         ${r.edge_category ? `<span class="tag cat-${esc(r.edge_category)}">${esc(r.edge_category.replace("_", " "))}</span>` : ""}

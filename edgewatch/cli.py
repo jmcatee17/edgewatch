@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from datetime import date
 
 from . import pipeline
 from .config import settings
-from .db import connect, init_db
+from .db import connect, get_state, init_db
 from .labels import label_summary
 
 
@@ -367,6 +368,95 @@ def _promote(args) -> None:
           f"shadow {out['frozen']['shadow']['model']}.")
 
 
+def _chat(args) -> None:
+    from .chat import agent
+    if args.check:
+        print(json.dumps(agent.check_models(), indent=2))
+        return
+    hist = None
+
+    def one(q):
+        nonlocal hist
+        res = agent.ask(q, history=hist, model=args.model, thread_id="cli")
+        if args.show_tools:
+            for c in res["tool_calls"]:
+                print(f"  · {c['name']}({json.dumps(c['args'], default=str)})")
+        print("\n" + res["answer"] + "\n")
+        g = res["grounding"]
+        note = "checked" if g["ok"] else "UNVERIFIED: " + "; ".join(g["problems"])
+        print(f"[{res['model']} · {len(res['tool_calls'])} tool calls · {res['input_tokens'] + res['output_tokens']:,} tokens"
+              f" · ${res['cost_usd']:.4f} · {res['seconds']}s · {note}{' (rewritten)' if g.get('rewritten') else ''}]")
+        hist = res["history"][-24:]
+
+    if args.question:
+        one(" ".join(args.question))
+        return
+    print("Ask EdgeWatch (empty line to quit)")
+    while True:
+        try:
+            q = input("> ").strip()
+        except EOFError:
+            break
+        if not q:
+            break
+        one(q)
+
+
+def _advisories(args) -> None:
+    from .sources import advisories as adv
+    if args.action == "status":
+        with connect(readonly=True) as conn:
+            n = len(adv.candidate_urls(conn))
+            rows = conn.execute("SELECT vendor, status, COUNT(*) FROM advisories GROUP BY vendor, status "
+                                "ORDER BY vendor, status").fetchall()
+        print(f"{n:,} candidate advisory URLs")
+        for r in rows:
+            print(f"  {r[0] or '?':<22} {r[1]:<10} {r[2]:>6,}")
+        return
+    out = adv.fetch_advisories(limit=args.limit, retry=args.retry, vendors=args.vendor,
+                               fetcher=adv.Fetcher(browser=not args.no_browser))
+    print(json.dumps(out, indent=2))
+
+
+def _rag(args) -> None:
+    from .chat import rag
+    if args.no_embed:
+        rag.set_embedder(None)
+        rag._EMBEDDER = False
+    if args.action == "build":
+        print(json.dumps(rag.build(), indent=2))
+        return
+    for h in rag.search(" ".join(args.query), source_types=args.types):
+        print(f"{h['rrf']:.4f} {h['matched_by']:<13} {h['id']}\n    {h['title']}\n    {h['text'][:200]!r}")
+
+
+def _chat_eval(args) -> None:
+    from .chat import evalset
+    if args.action == "build":
+        qs = evalset.build_questions()
+        from collections import Counter
+        print(f"{len(qs)} questions written to {evalset.PATH} "
+              f"({sum(q['held_out'] for q in qs)} held out): {dict(Counter(q['category'] for q in qs))}")
+        return
+    if args.action == "show":
+        with connect(readonly=True) as conn:
+            reps = json.loads(get_state(conn, "chat_eval") or "{}")
+        for k, r in reps.items():
+            print(f"{k}: {r['passed']}/{r['n']} passed · grounded {r['grounded_rate']:.0%} · "
+                  f"rewrites {r['rewrite_rate']:.0%} · ${r['cost_usd']:.3f}")
+            for c in r["by_category"]:
+                print(f"    {c['category']:<14} {int(c['passed'])}/{c['n']}  facts {c['facts']:.2f}  tools {c['tool_ok']:.2f}")
+        return
+    rep = evalset.run_eval(split=args.split, model=args.model, ablation=args.ablation, limit=args.limit)
+    print(f"{rep['passed']}/{rep['n']} passed · grounded {rep['grounded_rate'] or 0:.0%} · ${rep['cost_usd']:.3f}")
+    for c in rep["by_category"]:
+        print(f"    {c['category']:<14} {int(c['passed'])}/{c['n']}  facts {c['facts']:.2f}  tools {c['tool_ok']:.2f}")
+    for r in rep["rows"]:
+        if not r["passed"]:
+            print(f"  FAIL {r['id']} {r['category']}: tools={r['tools']} facts={r['facts']} grounded={r['grounded']}"
+                  f" {r.get('violations') or ''}")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="edgewatch", description="Edge-device exploitation early warning")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -457,6 +547,28 @@ def main(argv: list[str] | None = None) -> None:
     pr.add_argument("--yes", action="store_true", help="swap active and shadow if the rule is met")
     pr.add_argument("--exception", metavar="REASON",
                     help="promote OUTSIDE the rule as a documented exception, with this written reason (needs --yes)")
+    ch = sub.add_parser("chat", help="Part 2: ask Ask EdgeWatch a question from the terminal (needs OPENAI_API_KEY)")
+    ch.add_argument("question", nargs="*", help="the question (omit for an interactive session)")
+    ch.add_argument("--model", help="OpenAI model (default EDGEWATCH_CHAT_MODEL)")
+    ch.add_argument("--show-tools", action="store_true", help="print each tool call and its arguments")
+    ch.add_argument("--check", action="store_true", help="only check the API key and that the models exist")
+    ad = sub.add_parser("advisories", help="Part 2: fetch vendor advisory pages referenced by core CVEs")
+    ad.add_argument("action", choices=["fetch", "status"])
+    ad.add_argument("--limit", type=int, help="fetch at most this many pages")
+    ad.add_argument("--vendor", action="append", help="only this vendor (repeatable)")
+    ad.add_argument("--retry", action="store_true", help="retry pages that failed before")
+    ad.add_argument("--no-browser", action="store_true", help="never fall back to a headless browser")
+    rg = sub.add_parser("rag", help="Part 2: build or query the retrieval index")
+    rg.add_argument("action", choices=["build", "search"])
+    rg.add_argument("query", nargs="*")
+    rg.add_argument("--no-embed", action="store_true", help="BM25 only (skip the embedding model)")
+    rg.add_argument("--type", action="append", dest="types", help="search: restrict to a source type")
+    ce = sub.add_parser("chat-eval", help="Part 2: build the question set or run it against the assistant")
+    ce.add_argument("action", choices=["build", "run", "show"])
+    ce.add_argument("--split", choices=["dev", "held_out", "all"], default="dev")
+    ce.add_argument("--ablation", choices=["full", "no_rag", "no_rewrite"], default="full")
+    ce.add_argument("--model")
+    ce.add_argument("--limit", type=int)
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
     tt.add_argument("cve_ids", nargs="*")
     sub.add_parser("daily", help="the scheduled job: kev + update + gaps + snapshots + epss + labels")
@@ -517,6 +629,14 @@ def main(argv: list[str] | None = None) -> None:
             _promote(args)
         case "ensemble":
             _ensemble(args)
+        case "chat":
+            _chat(args)
+        case "advisories":
+            _advisories(args)
+        case "rag":
+            _rag(args)
+        case "chat-eval":
+            _chat_eval(args)
         case "show-text":
             _show_text(args.cve_ids)
         case "daily":

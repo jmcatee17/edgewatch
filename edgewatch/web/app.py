@@ -251,6 +251,7 @@ NAV = [
     ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
     ("health", "System health", None),
+    ("ask", "Ask EdgeWatch", None),
 ]
 
 
@@ -291,6 +292,89 @@ def health_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "health.html", {
         "nav": NAV, "active": "health",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+# ------------------------------------------------------------ Ask EdgeWatch (Part 2)
+
+@app.get("/api/cve/{cve_id}", tags=["production"])
+def api_cve(cve_id: str):
+    """Everything EdgeWatch knows about one CVE (the chat agent's get_cve tool)."""
+    from ..chat import tools
+    out = tools.get_cve(cve_id)
+    if not out.get("found"):
+        raise HTTPException(404, out.get("note", "not found"))
+    return out
+
+
+@app.get("/api/rag/chunk/{chunk_id:path}", tags=["chat"])
+def api_chunk(chunk_id: str):
+    """One indexed passage, as cited by Ask EdgeWatch."""
+    from ..chat import rag
+    c = rag.chunk(chunk_id)
+    if not c:
+        raise HTTPException(404, "passage not found")
+    return c
+
+
+@app.get("/api/chat/status", tags=["chat"])
+def api_chat_status(conn=Depends(db)):
+    """Is the chat assistant usable here (key, packages, index), and today's spend."""
+    import importlib.util
+    import json as _json
+    import os
+    from ..db import get_state
+    pk = {m: importlib.util.find_spec(m) is not None for m in ("agents", "chatkit", "sentence_transformers")}
+    idx = _json.loads(get_state(conn, "rag_index") or "null")
+    spent = conn.execute("SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM chat_turns "
+                         "WHERE substr(created_at, 1, 10) = ?", (date.today().isoformat(),)).fetchone()
+    return {"api_key": bool(os.environ.get("OPENAI_API_KEY")), "packages": pk, "index": idx,
+            "model": settings.chat_model, "escalation_model": settings.chat_model_escalation,
+            "today": {"turns": spent[1], "cost_usd": round(spent[0], 4), "cap_usd": settings.chat_daily_usd_cap}}
+
+
+@app.post("/chatkit", include_in_schema=False)
+async def chatkit_endpoint(request: Request):
+    from fastapi.responses import Response, StreamingResponse
+    try:
+        from chatkit.server import StreamingResult
+        from ..chat.server import server
+    except ImportError:
+        raise HTTPException(503, "chat extras not installed: pip install -e '.[chat]'")
+    result = await server().process(await request.body(), {"base": str(request.base_url).rstrip("/")})
+    if isinstance(result, StreamingResult):
+        return StreamingResponse(result, media_type="text/event-stream")
+    return Response(content=result.json, media_type="application/json")
+
+
+@app.get("/ask", response_class=HTMLResponse, include_in_schema=False)
+def ask_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "ask.html", {
+        "nav": NAV, "active": "ask", "model": settings.chat_model,
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/cve/{cve_id}", response_class=HTMLResponse, include_in_schema=False)
+def cve_page(request: Request, cve_id: str, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "cve.html", {
+        "nav": NAV, "active": None, "cve_id": cve_id.upper(),
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/rag/chunk/{chunk_id:path}", response_class=HTMLResponse, include_in_schema=False)
+def chunk_page(request: Request, chunk_id: str, conn=Depends(db)):
+    from ..chat import rag
+    c = rag.chunk(chunk_id)
+    if not c:
+        raise HTTPException(404, "passage not found")
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "chunk.html", {
+        "nav": NAV, "active": None, "c": c,
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

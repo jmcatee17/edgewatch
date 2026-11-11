@@ -231,6 +231,50 @@ difference vs the active model has a 90% range above zero. Failing that, it also
 the live scorecard once there are at least 30 exploited CVEs in closed windows and the same
 check passes. Without `--yes` it only reports.
 
+**Documented exception (2026-11-11):** neither condition was met (test split: lr-small 64% vs
+EPSS 68% recall at 10%), but EPSS's scores changed scale in June 2026 (an 8.1x rise in the
+median for edge CVEs CISA did not list, possibly the EPSS v5 release), and on live CVEs EPSS
+caught 10% of exploited CVEs in its top 10% against lr-small's 55%. `edgewatch promote
+--exception "<reason>" --yes` made lr-small active and EPSS the shadow, storing the reason and
+the evidence (rule check, live scorecard, drift, test results) with the freeze record. The
+"EPSS input stable" health check tracks the drift.
+
+## Part 2: Ask EdgeWatch (chat assistant)
+
+A chat panel (`/ask`, plus the button on every page) answers questions about the queue, a
+CVE's score, a vendor's KEV record and the models. The front end is OpenAI's ChatKit web
+component; the backend is this app (`POST /chatkit`), an OpenAI model through the Agents SDK,
+eight read-only tools over the database and retrieval over advisories, KEV entries, briefs and
+these docs. Answers are checked against the tool results before they are shown.
+
+```bash
+pip install -e ".[chat]"              # Agents SDK, ChatKit server, sentence-transformers, trafilatura, Playwright
+playwright install chromium           # only for advisory pages that need JavaScript
+# OPENAI_API_KEY=... in .env (public vulnerability data only is sent to OpenAI)
+edgewatch chat --check                # key present, configured models available
+edgewatch advisories fetch --limit 50 # vendor advisory pages for core CVEs (resumable; all: ~2,300 pages)
+edgewatch rag build                   # chunk + embed (gte-large on the Mac's GPU) + FTS5 index
+edgewatch chat "Why is CVE-2026-76418 ranked so high?" --show-tools
+edgewatch chat-eval build             # 60 questions from the database (20 held out)
+edgewatch chat-eval run               # dev questions; --split held_out for the final report
+edgewatch serve                       # then open /ask
+```
+
+| Tool | What it returns |
+|---|---|
+| `get_cve` | day-one facts, each frozen model's score and rank, the brief, KEV status (labelled hindsight) |
+| `explain_score` | lr-small's feature contributions vs the average edge CVE |
+| `search_cves` | CVEs by vendor, product, category, dates, KEV status or flagged-by role |
+| `todays_queue` | the ranked live queue from Today's brief |
+| `vendor_history` | a vendor's KEV entries, speed to KEV, ransomware use, as of a date |
+| `scorecard` | live, test or rolling accuracy |
+| `model_info` | active/shadow models, selection and promotion rules, health checks |
+| `search_docs` | retrieval: advisories, KEV entries, CVE text, briefs, these docs (BM25 + vectors, RRF) |
+
+Settings (`.env`): `EDGEWATCH_CHAT_MODEL` (default `gpt-6-luna`), `EDGEWATCH_CHAT_MODEL_ESCALATION`
+(`gpt-6.1-sol`, used for the one rewrite after a failed check), `EDGEWATCH_CHAT_DAILY_USD_CAP` (5),
+`EDGEWATCH_EMBED_MODEL` (`thenlper/gte-large`), `EDGEWATCH_ADVISORY_DELAY_S` (2).
+
 ## Schedule the daily job
 
 Edit the two paths in `deploy/com.edgewatch.daily.plist`, then:

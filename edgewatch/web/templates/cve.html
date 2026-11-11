@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}{{ cve_id }} · EdgeWatch{% endblock %}
+{% block crumb %}{{ cve_id }}{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1 class="mono" style="font-size:17px">{{ cve_id }}</h1>
+    <p id="c-sub"></p>
+  </div>
+  <div class="tools" style="display:flex;gap:12px">
+    <a class="btn-link" href="https://nvd.nist.gov/vuln/detail/{{ cve_id }}" target="_blank" rel="noopener">NVD</a>
+    <a class="btn-link" href="/ask?q={{ ('Why is ' ~ cve_id ~ ' ranked where it is?')|urlencode }}">Ask about it</a>
+  </div>
+</div>
+<div class="board" id="c-board" data-cve="{{ cve_id }}">
+  <section class="panel span-8"><div class="panel-head"><h2>Day one</h2><span class="hint">as the models saw it</span></div><div class="panel-body" id="c-day1"></div></section>
+  <section class="panel span-4"><div class="panel-head"><h2>Scores</h2><span class="hint">frozen models</span></div><div class="panel-body flush" id="c-scores"></div></section>
+  <section class="panel span-8"><div class="panel-head"><h2>Brief</h2></div><div class="panel-body" id="c-brief"></div></section>
+  <section class="panel span-4"><div class="panel-head"><h2>Hindsight</h2><span class="hint">not known at publication</span></div><div class="panel-body" id="c-hind"></div></section>
+</div>
+<script src="/static/cve.js"></script>
+{% endblock %}

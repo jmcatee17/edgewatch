@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Ask EdgeWatch · EdgeWatch{% endblock %}
+{% block crumb %}Ask EdgeWatch{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Ask EdgeWatch</h1>
+    <p>Questions about today's queue, a CVE's score, a vendor's KEV record or how the models perform. Answers come from EdgeWatch's data and vendor advisories, with links to the records.</p>
+  </div>
+  <div class="status" id="chat-status" style="color:var(--text-3);font-size:11.5px"></div>
+</div>
+<div class="board">
+  <section class="panel span-8 ask-panel">
+    <div class="panel-body flush" id="chat-wrap">
+      <openai-chatkit id="chat"></openai-chatkit>
+      <div class="notice warn" id="chat-off" hidden></div>
+    </div>
+  </section>
+  <section class="panel span-4">
+    <div class="panel-head"><h2>How it answers</h2></div>
+    <div class="panel-body ask-notes">
+      <p><b>Tools first.</b> Each answer is built from lookups against EdgeWatch's database: CVE records, the frozen models' scores, KEV history, the live scorecard. The steps show while it works.</p>
+      <p><b>Retrieval.</b> Vendor advisories, KEV entries, briefs and the project docs are searched by keyword and by meaning; quoted passages are cited with numbered links.</p>
+      <p><b>Checked.</b> Before an answer is shown, CVE ids, figures, KEV claims and citations are checked against what the tools returned. A failed check gets one rewrite; anything still unverified is marked.</p>
+      <p><b>Day one vs hindsight.</b> Scores use only what was known at publication. Whether CISA later listed a CVE in KEV is labelled as hindsight.</p>
+      <p style="color:var(--text-3)">Model: <span class="mono">{{ model }}</span> via OpenAI. Only public vulnerability data is sent.</p>
+    </div>
+  </section>
+</div>
+<script src="https://cdn.platform.openai.com/deployments/chatkit/chatkit.js" async></script>
+<script src="/static/chat.js"></script>
+{% endblock %}

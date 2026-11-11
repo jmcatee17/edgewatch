@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Passage · EdgeWatch{% endblock %}
+{% block crumb %}Cited passage{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>{{ c.title }}</h1>
+    <p><span class="tag">{{ c.source_type }}</span> <span class="mono">{{ c.chunk_id }}</span>{% if c.first_seen %} · known from {{ c.first_seen }}{% endif %}
+      {% if c.url and c.url.startswith('http') %} · <a href="{{ c.url }}" target="_blank" rel="noopener">original</a>{% endif %}</p>
+  </div>
+</div>
+<section class="panel"><div class="panel-body"><div class="passage">{{ c.text }}</div></div></section>
+{% endblock %}
