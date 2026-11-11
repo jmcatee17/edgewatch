@@ -27,6 +27,7 @@ from ..db import connect, utcnow
 log = logging.getLogger(__name__)
 
 MAX_TEXT = 40_000
+BROWSER_GIVE_UP = 3           # consecutive browser failures before a domain is skipped for the run
 
 # domain suffix -> vendor (vendor-owned advisory sites only)
 VENDOR_DOMAINS = {
@@ -93,6 +94,7 @@ class Fetcher:
         self.robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self.last: dict[str, float] = defaultdict(float)
         self.browser = browser
+        self.browser_fail: dict[str, int] = defaultdict(int)
         self._pw = None
 
     def allowed(self, url: str) -> bool:
@@ -130,12 +132,26 @@ class Fetcher:
         if self._pw is None:
             self._pw = sync_playwright().start()
             self._b = self._pw.chromium.launch()
+        domain = urlparse(url).hostname or ""
+        if self.browser_fail[domain] >= BROWSER_GIVE_UP:
+            return None
         page = self._b.new_page(user_agent=settings.user_agent)
         try:
-            page.goto(url, timeout=45_000, wait_until="networkidle")
-            return page.content()
+            # Portals built on Salesforce and similar (Juniper, F5) keep connections open, so
+            # "networkidle" never comes: load the document, then wait for text to render.
+            page.goto(url, timeout=25_000, wait_until="domcontentloaded")
+            try:
+                page.wait_for_function("document.body && document.body.innerText.length > 1500", timeout=15_000)
+            except Exception:  # noqa: BLE001 - short pages are fine; take what rendered
+                pass
+            html = page.content()
+            self.browser_fail[domain] = 0
+            return html
         except Exception as e:  # noqa: BLE001
-            log.info("browser fetch failed for %s: %s", url, e)
+            self.browser_fail[domain] += 1
+            log.info("browser fetch failed for %s (%s)%s", url, str(e).splitlines()[0][:120],
+                     "; no more browser attempts on this domain this run"
+                     if self.browser_fail[domain] >= BROWSER_GIVE_UP else "")
             return None
         finally:
             page.close()

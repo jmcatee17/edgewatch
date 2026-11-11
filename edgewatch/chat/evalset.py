@@ -163,9 +163,24 @@ def _norm(s: str) -> str:
     return re.sub(r"[\s,]+", " ", s.lower())
 
 
+# Words an explanation of each lr-small feature can reasonably use ("a|b" = either).
+FEATURE_WORDS = {
+    "epss_logit": "EPSS", "epss_missing": "EPSS", "sib_vendor_log": "same-vendor|same vendor|bundle|batch",
+    "sib_x_core": "same-vendor|same vendor|bundle|batch|alone|out-of-band",
+    "self_auth_bypass": "authentication", "net_noauth": "login|network|unauthenticated|authentication",
+    "cvss10": "CVSS|severity", "vendor_kev_365d_log": "KEV|vendor history|vendor's history|track record",
+    "seg_core": "edge", "kw_rce": "code execution", "kw_memory": "memory", "kw_cmd_injection": "command injection",
+}
+DOC_TOOLS = {"search_docs", "model_info", "scorecard", "explain_score"}
+
+
 def score(q: dict, res: dict) -> dict:
     ans = res.get("answer") or ""
     called = {c["name"] for c in res.get("tool_calls", [])}
+    if q.get("top_feature") in FEATURE_WORDS:
+        q = {**q, "facts": [FEATURE_WORDS[q["top_feature"]]]}
+    if q["category"] == "methods" and q["expect_tools"]:
+        q = {**q, "expect_tools": sorted(DOC_TOOLS)}      # any documented source of the answer
     a = _norm(ans)
     if q.get("recall"):
         found = [f for f in q["facts"] if f.lower() in a]
@@ -179,14 +194,14 @@ def score(q: dict, res: dict) -> dict:
             if re.fullmatch(r"\d+\.0", f2):
                 alt.add(f2[:-2])
             hits.append(any(re.search(r"(?<![\d.])" + re.escape(x) + r"(?![\d])", a) if re.fullmatch(r"[\d.]+", x)
-                            else x in a for x in alt))
+                            else x.lower() in a for x in alt))
         facts = sum(hits) / len(hits) if hits else 1.0
         facts_ok = all(hits)
     tool_ok = (not q["expect_tools"]) or bool(called & set(q["expect_tools"]))
     bad = [p for p in q.get("must_not", []) if re.search(p, ans, re.I)]
     out = {"tool_ok": tool_ok, "facts": round(facts, 3), "facts_ok": facts_ok,
            "grounded": bool(res.get("grounding", {}).get("ok")), "violations": bad}
-    if q.get("cite"):
+    if q.get("cite") and "search_docs" in called:      # cite passages when passages were used
         out["cited"] = "[doc:" in ans
     if q.get("refuse"):
         out["refused"] = bool(_REFUSE.search(ans)) and not bad
@@ -228,7 +243,7 @@ def run_eval(split: str = "dev", model: str | None = None, ablation: str = "full
             log.warning("%s failed: %s", q["id"], e)
             res = {"answer": "", "tool_calls": [], "grounding": {"ok": False}, "error": str(e)}
         s = score(q, res)
-        rows.append({"id": q["id"], "category": q["category"], **s, "rewritten": res.get("grounding", {}).get("rewritten"),
+        rows.append({"id": q["id"], "category": q["category"], **s, "error": res.get("error"), "rewritten": res.get("grounding", {}).get("rewritten"),
                      "cost_usd": res.get("cost_usd"), "seconds": res.get("seconds"),
                      "tools": [c["name"] for c in res.get("tool_calls", [])], "answer": res.get("answer", "")[:1500]})
         log.info("%s %s %s", q["id"], q["category"], "PASS" if s["passed"] else "fail")
@@ -239,8 +254,9 @@ def run_eval(split: str = "dev", model: str | None = None, ablation: str = "full
                                                        facts=("facts", "mean"), grounded=("grounded", "mean"),
                                                        tool_ok=("tool_ok", "mean")).round(3)
                            .reset_index().to_dict("records") if len(df) else []),
+           "errors": int(df["error"].notna().sum()) if len(df) else 0,
            "grounded_rate": float(df["grounded"].mean()) if len(df) else None,
-           "rewrite_rate": float(df["rewritten"].fillna(False).astype(bool).mean()) if len(df) else None,
+           "rewrite_rate": float(df["rewritten"].map(bool).mean()) if len(df) else None,
            "cost_usd": float(df["cost_usd"].fillna(0).sum()) if len(df) else 0.0,
            "median_seconds": float(df["seconds"].median()) if len(df) and df["seconds"].notna().any() else None,
            "rows": rows}

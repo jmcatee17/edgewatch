@@ -265,3 +265,34 @@ def test_web_chat_routes(chat):
     assert c.get("/cve/CVE-2026-9000").status_code == 200
     page = c.get("/ask").text
     assert "openai-chatkit" in page and "/static/chat.js" in page
+
+
+def test_sync_ask_reuses_one_event_loop(chat):
+    a = chat["agent"]
+    a.ask("one", model=_fake_model([("text", "No CVE here.")]))
+    loop = a._LOOP
+    a.ask("two", model=_fake_model([("text", "Still none.")]))
+    assert a._LOOP is loop and not loop.is_closed()
+
+
+def test_kev_hedges_are_not_claims(chat):
+    g = chat["grounding"]
+    calls = [{"name": "get_cve", "args": {}, "output": {"found": True, "cve_id": "CVE-2026-19868",
+                                                     "hindsight": {"in_kev": True}}}]
+    assert g.check("CVE-2026-19868 was not flagged; that does not mean it is absent from KEV.", calls)["ok"]
+    assert not g.check("CVE-2026-19868 has not been added to the KEV catalog.", calls)["ok"]
+    calls[0]["output"]["hindsight"]["in_kev"] = False
+    assert not g.check("CVE-2026-19868: CISA later added it to KEV.", calls)["ok"]
+    assert g.check("CVE-2026-19868 is not listed in KEV.", calls)["ok"]
+
+
+def test_eval_rubric_methods_and_features(chat):
+    ev = chat["evalset"]
+    m = {"category": "methods", "expect_tools": ["search_docs", "model_info"], "facts": ["2023"], "cite": True}
+    r = ev.score(m, {"answer": "Folds 2023H2 to 2025H1.", "tool_calls": [{"name": "scorecard"}], "grounding": {"ok": True}})
+    assert r["passed"]                                  # scorecard is a documented source; no passages, no cite needed
+    r = ev.score(m, {"answer": "Folds 2023H2.", "tool_calls": [{"name": "search_docs"}], "grounding": {"ok": True}})
+    assert not r["passed"]                              # passages used but not cited
+    w = {"category": "score_why", "expect_tools": ["explain_score"], "facts": ["KEV"], "top_feature": "vendor_kev_365d_log"}
+    assert ev.score(w, {"answer": "Mostly the vendor history feature.", "tool_calls": [{"name": "explain_score"}],
+                        "grounding": {"ok": True}})["passed"]

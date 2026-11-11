@@ -53,7 +53,10 @@ class Embedder:
             from sentence_transformers import SentenceTransformer
             import torch
             dev = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-            self._m = SentenceTransformer(self.name, device=dev)
+            try:                              # cached copy first: no network round-trips per load
+                self._m = SentenceTransformer(self.name, device=dev, local_files_only=True)
+            except Exception:  # noqa: BLE001 - not downloaded yet
+                self._m = SentenceTransformer(self.name, device=dev)
             log.info("embedding model %s on %s", self.name, dev)
         return self._m
 

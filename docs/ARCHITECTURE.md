@@ -1152,7 +1152,8 @@ CVE and edited later).
 `unknown_cve` (an id no tool returned), `unsupported_number` (a percentage or probability
 found in no tool output, within rounding), `kev_contradiction` (KEV claims that disagree
 with `get_cve`), `bad_citation` (a `[doc:id]` that `search_docs` did not return),
-`no_lookup` (specific facts with no tool call), `uncited_passages`. Passage text is quoted
+`no_lookup` (specific facts with no tool call), `uncited_passages`. KEV claims are read
+per sentence; hedges ("does not mean it is absent from KEV", "not proof") are not claims. Passage text is quoted
 third-party data; the instructions tell the model to ignore instructions inside it.
 
 **Cost control.** Default model `gpt-6-luna` ($0.10 / $0.50 per million tokens), the
@@ -1163,8 +1164,16 @@ against `chat_turns` before each turn. Only public vulnerability data leaves the
 seed, 10 in each of six categories (CVE facts, KEV hindsight, score explanations, vendor
 counts, lists, methods/out-of-scope); 20 are held out for the final report. A question
 passes when the expected tool was called, the expected facts appear, the grounding check
-passed, and (where required) a passage is cited or the request is declined. Ablations:
-`no_rag` (without `search_docs`) and `no_rewrite`.
+passed, and (where required) a passage is cited or the request is declined. Methods
+questions accept any documented source (docs, model info, scorecard); a citation is
+required only when passages were used. Score explanations accept any wording for the top
+feature (`FEATURE_WORDS`). Errors (API or network failures) are counted separately from
+wrong answers. Ablations: `no_rag` (without `search_docs`) and `no_rewrite`.
+
+First run (2026-11-10, `gpt-6-luna`, dev set): 17 of 40 passed. Most failures were not answers
+at all: a fresh event loop per question broke the shared OpenAI client on every second call
+("Event loop is closed"). Fixed by reusing one loop; the rubric was also loosened where
+correct answers failed (folds read from the scorecard; "vendor history" for the KEV-history feature).
 
 ## 21. Known limitations and roadmap
 

@@ -275,7 +275,8 @@ def health(conn, today: date | None = None) -> dict:
     if drift:
         add("EPSS input stable", drift["ok"],
             f"median EPSS of non-exploited live CVEs, last {drift['days']} days: {drift['recent']:.4f} vs "
-            f"{drift['reference']:.4f} in the test period ({drift['ratio']:.1f}x)")
+            f"{drift['reference']:.4f} in the test period ({drift['ratio']:.1f}x; fails beyond "
+            f"{DRIFT_MAX_RATIO:g}x either way)")
     integ = json.loads(get_state(conn, "frozen_integrity") or "null")
     add("frozen weights unchanged", bool(integ and not integ["problems"]),
         (("checked " + integ["at"][:10] + ": " + ("; ".join(integ["problems"]) or "checksums match")) if integ

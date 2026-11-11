@@ -36,7 +36,7 @@
     startScreen: {
       greeting: "What should we look at?",
       prompts: [
-        { label: "Today's flagged CVEs", prompt: "Which CVEs did the production model flag in the last 7 days, and which look most urgent?", icon: "calendar" },
+        { label: "Today's flagged CVEs", prompt: "Which CVEs did the production model flag in the last 14 days, and which look most urgent?", icon: "calendar" },
         { label: "Why this score?", prompt: "Pick the top-ranked CVE in today's queue and explain why the production model ranks it so high.", icon: "analytics" },
         { label: "Vendor track record", prompt: "How often have Ivanti's edge vulnerabilities been added to KEV in the past year, and how fast?", icon: "book-clock" },
         { label: "How accurate is it?", prompt: "How well does the production model do compared with EPSS, on the test split and live?", icon: "chart" },

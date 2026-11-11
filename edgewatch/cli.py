@@ -448,13 +448,16 @@ def _chat_eval(args) -> None:
                 print(f"    {c['category']:<14} {int(c['passed'])}/{c['n']}  facts {c['facts']:.2f}  tools {c['tool_ok']:.2f}")
         return
     rep = evalset.run_eval(split=args.split, model=args.model, ablation=args.ablation, limit=args.limit)
-    print(f"{rep['passed']}/{rep['n']} passed · grounded {rep['grounded_rate'] or 0:.0%} · ${rep['cost_usd']:.3f}")
+    print(f"{rep['passed']}/{rep['n']} passed · grounded {rep['grounded_rate'] or 0:.0%} · ${rep['cost_usd']:.3f}"
+          + (f" · {rep['errors']} ERRORS (not answers; see the log)" if rep.get("errors") else ""))
     for c in rep["by_category"]:
         print(f"    {c['category']:<14} {int(c['passed'])}/{c['n']}  facts {c['facts']:.2f}  tools {c['tool_ok']:.2f}")
     for r in rep["rows"]:
         if not r["passed"]:
             print(f"  FAIL {r['id']} {r['category']}: tools={r['tools']} facts={r['facts']} grounded={r['grounded']}"
-                  f" {r.get('violations') or ''}")
+                  f" {r.get('violations') or ''}{' ERROR ' + r['error'] if r.get('error') else ''}")
+            if r.get("answer"):
+                print("       " + r["answer"][:240].replace("\n", " "))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -581,6 +584,9 @@ def main(argv: list[str] | None = None) -> None:
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if not args.verbose:                           # per-request lines from HTTP clients and HF hub
+        for noisy in ("httpx", "huggingface_hub", "sentence_transformers", "trafilatura", "openai.agents"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
     if args.cmd != "serve":
         init_db()
 

@@ -59,9 +59,11 @@ def _rank(conn, run_id: int, split: str, cve_id: str) -> dict | None:
         if hit.empty:
             return None
         x = hit.iloc[0]
-        return {"score": _clean(float(x["score"])) if x["score"] is not None else None,
+        rank = int((g["score"].astype(float) > float(x["score"])).sum()) + 1 if pd.notna(x["score"]) else None
+        return {"score": round(float(x["score"]), 4) if pd.notna(x["score"]) else None,
+                "rank": rank, "ranked_among": int(len(g)),
                 "top_pct": round((1 - float(x["pct"])) * 100 + 0.5, 1) if pd.notna(x["pct"]) else None,
-                "flagged": bool(x["flagged"]), "ranked_among": int(len(g)),
+                "flagged": bool(x["flagged"]),
                 "basis": "live core CVEs scored in the trailing 180 days"}
     g = pd.read_sql_query(
         """SELECT p.cve_id, p.score FROM predictions p JOIN labels l USING (cve_id)
@@ -71,9 +73,10 @@ def _rank(conn, run_id: int, split: str, cve_id: str) -> dict | None:
     s = g["score"].astype(float).fillna(-np.inf)
     pct = s.rank(pct=True, method="max")
     i = g.index[g["cve_id"] == cve_id][0]
-    return {"score": _clean(float(g.loc[i, "score"])) if g.loc[i, "score"] is not None else None,
+    return {"score": round(float(g.loc[i, "score"]), 4) if pd.notna(g.loc[i, "score"]) else None,
+            "rank": int((s > s[i]).sum()) + 1, "ranked_among": int(len(g)),
             "top_pct": round((1 - float(pct[i])) * 100 + 0.5, 1),
-            "flagged": bool(pct[i] > 0.9), "ranked_among": int(len(g)),
+            "flagged": bool(pct[i] > 0.9),
             "basis": f"core CVEs in the {split} split"}
 
 
@@ -217,7 +220,7 @@ def search_cves(vendor: str | None = None, product: str | None = None, category:
 
 # ------------------------------------------------------------------ todays_queue
 
-def todays_queue(days: int = 7, flagged_only: bool = True, limit: int = 25) -> dict:
+def todays_queue(days: int = 14, flagged_only: bool = True, limit: int = 25) -> dict:
     """The ranked queue on Today's brief: live core CVEs from the last `days`, ranked by the
     production model, with the shadow's view, EPSS and KEV status.
 
@@ -227,10 +230,12 @@ def todays_queue(days: int = 7, flagged_only: bool = True, limit: int = 25) -> d
         limit: maximum rows returned.
     """
     from ..production import brief
-    days = max(1, min(int(days or 7), 30))
+    days = max(1, min(int(days or 14), 30))
     with connect(readonly=True) as conn:
         b = brief(conn, days)
     rows = b["rows"]
+    awaiting = sum(1 for r in rows if r.get("active_pct") is None)
+    n_all = len(rows)
     if flagged_only:
         rows = [r for r in rows if r.get("active_flagged")]
     keep = ("cve_id", "published", "edge_vendor", "product", "edge_category", "cvss_base", "epss",
@@ -243,8 +248,11 @@ def todays_queue(days: int = 7, flagged_only: bool = True, limit: int = 25) -> d
                 x[k.replace("_pct", "_top_pct")] = round((1 - x.pop(k)) * 100 + 0.5, 1)
         out.append(x)
     return {"production": b.get("frozen"), "days": days, "flagged_only": flagged_only,
-            "total": len(rows), "rows": out, "scored_at": b.get("scored_at"),
-            "note": "flagged = top 10% of live CVEs scored by that model in the trailing 180 days"}
+            "total": len(rows), "published_in_window": n_all, "awaiting_score": awaiting, "rows": out,
+            "scored_at": b.get("scored_at"),
+            "note": ("flagged = top 10% of live CVEs scored by that model in the trailing 180 days. "
+                     "awaiting_score = CVEs published in the window that are not scored yet: EPSS-based "
+                     "scoring waits up to 7 days for EPSS's first score, so the newest CVEs appear later")}
 
 
 # ------------------------------------------------------------------ explain_score

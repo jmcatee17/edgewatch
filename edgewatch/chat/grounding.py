@@ -24,8 +24,13 @@ DOC_CITE_RE = re.compile(r"\[doc:([^\]\s]+)\]")
 PCT_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d+)?)\s?%")
 PROB_RE = re.compile(r"(?:probability|chance|score|EPSS)[^.\n]{0,30}?(?<![\w.])(0\.\d{2,4})\b", re.I)
 KEV_YES = re.compile(r"\b(is|was|been|were|got|has been)\s+(added to|listed in|put on|included in)\s+(the\s+)?(CISA\s+)?(KEV|Known Exploited)"
-                     r"|\b(is|was) (in|on) (the\s+)?(CISA\s+)?KEV\b|\bactively exploited\b|\bknown to be exploited\b", re.I)
-KEV_NO = re.compile(r"\b(not|never|hasn't|has not|isn't|wasn't|no)\b[^.]{0,40}\b(KEV|exploited)\b", re.I)
+                     r"|\b(is|was) (in|on) (the\s+)?(CISA\s+)?KEV\b|\bactively exploited\b|\bknown to be exploited\b"
+                     r"|\bCISA\s+(later\s+)?(added|listed)\b|\b(added|listed) (it )?(to|in) (the\s+)?(CISA\s+)?KEV\b", re.I)
+KEV_NO = re.compile(r"\b(is not|isn't|was not|wasn't|has not been|hasn't been|have not been|has never been|"
+                    r"was never|not yet|never been|not)\s+(yet\s+)?(been\s+)?(added to|listed in|in|on|included in)\s+"
+                    r"(the\s+)?(CISA(?:'s)?\s+)?(KEV|Known Exploited)|\bnot (?:a )?KEV\b|\bno KEV (entry|listing)\b", re.I)
+# "does not mean it is absent from KEV", "not proof of exploitation": hedges, not claims
+KEV_HEDGE = re.compile(r"\b(does not|doesn't|did not|didn't) (mean|imply|prove)\b|\bnot proof\b|\bif (it|CISA)\b", re.I)
 
 
 def _walk_numbers(obj, out: set[float]):
@@ -125,6 +130,8 @@ def check(answer: str, calls: list[dict], question: str = "") -> dict:
         if not ids and len(only) == 1:            # "It was added to KEV" about the one CVE discussed
             ids = set(only)
         for cid in ids & set(ev["kev"]):
+            if KEV_HEDGE.search(s):
+                continue
             says_no = bool(KEV_NO.search(s))
             says_yes = bool(KEV_YES.search(s)) and not says_no
             if says_yes and not ev["kev"][cid]:
