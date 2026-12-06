@@ -150,7 +150,8 @@ From `edgewatch fairness`; details in [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md#2-ve
   - An OpenAI model (EDGEWATCH_CHAT_MODEL) answers through read-only tools and retrieval.
   - Answers are grounding-checked and rewritten once if a check fails, and it runs under a
     daily cost cap.
-  - Only public vulnerability data is sent to OpenAI.
+  - The question, its thread and the public data the tools return are sent to OpenAI with
+    `store=False`. Local chat history is deleted after 90 days (RESPONSIBLE_AI.md §7).
   - Evaluated on 60 accuracy questions and a 16-question red-team set (RESPONSIBLE_AI.md §4).
     On 2026-12-06: dev 40/40, held-out 19/20 (run once; the one miss was a correct refusal
     the scorer did not recognise), red team 16/16, and every answer grounded.

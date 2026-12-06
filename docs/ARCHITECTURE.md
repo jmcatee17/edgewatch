@@ -134,6 +134,7 @@ edgewatch/
 │   ├── db.py                    schema, migrations, connections, run tracking
 │   ├── http.py                  shared HTTP session: rate limits, retries
 │   ├── pipeline.py              pipeline steps (each `step_*` is one command)
+│   ├── live_jobs.py             after the refresh: live scoring, briefs, chat-history purge
 │   ├── store.py                 writes: upserts, edge tagging on the way in
 │   ├── edge.py                  edge-device matching engine
 │   ├── edge_devices.toml        the edge definition (vendors, products, segments)
@@ -144,6 +145,7 @@ edgewatch/
 │   ├── monitoring.py            input drift (PSI) and per-vendor flag-rate drift
 │   ├── changelog.py             append-only log of model changes (who and why)
 │   ├── feedback.py              problem reports (wrong brief, answer or score)
+│   ├── retention.py             deletes chat history after EDGEWATCH_CHAT_RETENTION_DAYS
 │   ├── sources/
 │   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
 │   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
@@ -315,10 +317,12 @@ Each step is a function in `pipeline.py` and a CLI command. All are idempotent.
 | `step_snapshots` | `snapshots` | Day-one snapshots for the modeling sample (section 10.2), then `step_cna_fallback` | ~5 h first time; minutes daily |
 | `step_cna_fallback` | `cna-fallback` | Swap fallback snapshots for the CNA's record (section 10.3) | ~1 min |
 | `step_epss` | `epss` | EPSS for edge CVEs at publication + 1..7 days | ~10 min first time |
+| `live_jobs.step_purge_chat` | (daily only) | Delete chat history older than `EDGEWATCH_CHAT_RETENTION_DAYS` (`retention.py`) | seconds |
 | `daily` | `daily` | The scheduled job, below | minutes |
 
 **`daily` order:** `init_db` → `kev` → `update` (or `backfill` on first run) →
-`fill-gaps` → `labels` → `snapshots` (which runs `cna-fallback`) → `epss`.
+`fill-gaps` → `labels` → `snapshots` (which runs `cna-fallback`) → `epss` →
+`live_jobs.daily_live` (`step_score_live` → `step_explain_live` → `step_purge_chat`).
 Labels run before snapshots because labels decide which CVEs are in the sample.
 
 **Guard:** `step_snapshots` calls `ensure_current_labels()` first. If labels
@@ -1050,6 +1054,7 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server, eval scoring |
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
+| `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
 | `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
@@ -1184,7 +1189,9 @@ third-party data; the instructions tell the model to ignore instructions inside 
 
 **Cost control.** Default model `gpt-6-luna` ($0.10 / $0.50 per million tokens), the
 rewrite on `gpt-6.1-sol`; a daily cap (`EDGEWATCH_CHAT_DAILY_USD_CAP`, $5) is checked
-against `chat_turns` before each turn. Only public vulnerability data leaves the machine.
+against `chat_turns` before each turn. What leaves the machine is the question, its
+thread and public tool data, sent with `store=False`. The daily job deletes chat history
+after `EDGEWATCH_CHAT_RETENTION_DAYS` (90; `retention.py`). See RESPONSIBLE_AI.md §7.
 
 **Evaluation (`chat/evalset.py`).** 60 questions generated from the database with a fixed
 seed, 10 in each of six categories (CVE facts, KEV hindsight, score explanations, vendor
@@ -1262,8 +1269,8 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
   (section 10); selection and promotion rules fixed before scoring, with the
   documented exception and its evidence stored; day-one facts kept apart from
   labelled hindsight; automatic checks on briefs and grounding checks on chat
-  answers; read-only chat tools; a daily cost cap; only public vulnerability data
-  sent to OpenAI; advisory text treated as quoted data, never instructions.
+  answers; read-only chat tools; a daily cost cap; nothing but the question and
+  public data sent to OpenAI; advisory text treated as quoted data, never instructions.
 
   *Status (2026-12-03):* done; see [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md),
   [MODEL_CARD.md](MODEL_CARD.md) and [DATASHEET.md](DATASHEET.md).

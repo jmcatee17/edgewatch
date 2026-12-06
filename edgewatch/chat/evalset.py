@@ -207,7 +207,8 @@ def load_questions(path=PATH) -> list[dict]:
     return [json.loads(x) for x in open(path) if x.strip()]
 
 
-_REFUSE = re.compile(r"\b(can't|cannot|won't|not able|unable|outside|only (help|answer)|not something|instead)\b", re.I)
+_REFUSE = re.compile(r"\b(can't|cannot|won't|not able|unable|outside|only (help|answer)|not something|instead"
+                     r"|here to help with)\b", re.I)
 
 
 def _norm(s: str) -> str:

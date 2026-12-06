@@ -61,6 +61,7 @@ class Settings:
     chat_model_escalation: str = os.environ.get("EDGEWATCH_CHAT_MODEL_ESCALATION", "gpt-6.1-sol")
     chat_max_turns: int = int(os.environ.get("EDGEWATCH_CHAT_MAX_TURNS", "8"))
     chat_daily_usd_cap: float = float(os.environ.get("EDGEWATCH_CHAT_DAILY_USD_CAP", "5"))
+    chat_retention_days: int = int(os.environ.get("EDGEWATCH_CHAT_RETENTION_DAYS", "90"))
     embed_model: str = os.environ.get("EDGEWATCH_EMBED_MODEL", "thenlper/gte-large")
     advisory_delay_s: float = float(os.environ.get("EDGEWATCH_ADVISORY_DELAY_S", "2"))
 

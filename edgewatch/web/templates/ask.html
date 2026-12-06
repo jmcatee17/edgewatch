@@ -24,7 +24,8 @@
       <p><b>Checked.</b> Before an answer is shown, CVE ids, figures, KEV claims and citations are checked against what the tools returned. A failed check gets one rewrite; anything still unverified is marked.</p>
       <p><b>Day one vs hindsight.</b> Scores use only what was known at publication. Whether CISA later listed a CVE in KEV is labelled as hindsight.</p>
       <p><b>Check before acting.</b> Answers are machine-written. Scores are a ranking for triage, not proof of exploitation, and come with the model's live accuracy.</p>
-      <p style="color:var(--text-3)">Model: <span class="mono">{{ model }}</span> via OpenAI. Only public vulnerability data is sent.</p>
+      <p><b>Privacy.</b> Your questions are sent to OpenAI (not stored there) and kept here for 90 days. Don't paste hostnames, customer names or other confidential details.</p>
+      <p style="color:var(--text-3)">Model: <span class="mono">{{ model }}</span> via OpenAI, with your question and public vulnerability data only.</p>
       <div id="ask-report"></div>
     </div>
   </section>

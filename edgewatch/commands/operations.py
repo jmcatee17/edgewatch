@@ -48,8 +48,8 @@ def explain(args) -> None:
 # ------------------------------------------------------------------ live
 
 def _live_score() -> None:
-    from .. import pipeline
-    n = pipeline.step_score_live()   # same step the daily job runs, so System health sees it
+    from .. import live_jobs
+    n = live_jobs.step_score_live()   # same step the daily job runs, so System health sees it
     with connect(readonly=True) as conn:
         st = json.loads(get_state(conn, "live_scored") or "{}")
         integ = json.loads(get_state(conn, "frozen_integrity") or "{}")
@@ -58,8 +58,8 @@ def _live_score() -> None:
 
 
 def _live_explain() -> None:
-    from .. import pipeline
-    print(f"{pipeline.step_explain_live()} new briefs")
+    from .. import live_jobs
+    print(f"{live_jobs.step_explain_live()} new briefs")
 
 
 def _scorecard_line(r: dict) -> str:

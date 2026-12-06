@@ -14,6 +14,7 @@ guards against it, and the evidence. Figures are as of 2026-12-03 (chat evaluati
 | The world drifts away from the evaluation | Health checks on EPSS, inputs and per-vendor flag rates | §6 |
 | Silent model changes | Append-only change log: who and why | §6 |
 | No route for "this is wrong" | Report forms, then the triage process below | §6 |
+| What people type leaves the machine or is kept too long | OpenAI keeps no copy; local chat history deleted after 90 days | §7 |
 
 ## 1. Model and data documentation
 
@@ -166,9 +167,25 @@ An attacker could use the same ranking to choose targets.
 | frozen weights unchanged | checksums of the frozen models | any mismatch | passing |
 
 The failing checks are real findings, not noise. They are why the live scorecard, not the
-test split, is the current evidence for lr-small. The Cisco shift needs a look: either
-Cisco's recent CVEs really are riskier (network-reachable, auth-bypass descriptions), or
-lr-small leans on Cisco's KEV history.
+test split, is the current evidence for lr-small.
+
+**The Cisco shift, investigated (2026-12-06).** lr-small's per-feature contributions were
+compared for Cisco's 129 test CVEs and its 66 live CVEs from the last 180 days.
+
+- **What moved.** Two signals account for most of the rise:
+  - **CVSS:** mean 8.4 live against 6.9 on test, adding about +0.8 log-odds on average.
+  - **Cisco's own KEV history:** more KEV entries in the past year than during the test
+    period, adding about +0.6.
+  - Smaller same-vendor batches and higher EPSS add about +0.3 each.
+- **Whether it is justified.**
+  - lr-small caught 5 of Cisco's 6 exploited live CVEs. Of the 44 Cisco CVEs it did not
+    flag, 1 was exploited.
+  - Cisco's live exploitation rate (9.4%, 6/64 closed windows) is above its test rate (7.0%).
+  - The flagged Cisco CVEs are less often exploited than flagged CVEs from other vendors
+    (25%, 5/20, against 38%, 15/40). With these counts that gap is within noise.
+- **Conclusion.** The shift follows real changes in Cisco's recent CVEs and in its
+  exploitation record. It is not a defect. It does confirm that vendor KEV history is a
+  feedback loop: a vendor with a bad year is ranked higher the next year. Keep the check on.
 
 **Model change log.**
 
@@ -201,6 +218,34 @@ lr-small leans on Cisco's KEV history.
        through the promotion rule or a documented exception.
   5. Resolve with `edgewatch feedback --resolve ID --note "what was done"`.
 
+## 7. Privacy: what leaves the machine
+
+**What is sent to OpenAI.** Ask EdgeWatch sends three things:
+
+- the question as typed;
+- the earlier turns of the same thread;
+- the tool results it uses: public CVE, KEV, EPSS and advisory data, and EdgeWatch's own
+  scores.
+
+A question is free text, so it can carry more than public data: a hostname, an asset list,
+a customer name. The ranking models and briefs run locally and send nothing.
+
+**Safeguards:**
+
+- **No copy is kept at OpenAI.** Every request sets `store=False`. Reasoning comes back
+  encrypted and is sent back within the same answer, so no conversation state stays on
+  OpenAI's side. The Agents SDK's tracing upload is off unless `EDGEWATCH_CHAT_TRACING=1`.
+- **The user is told.** The Ask EdgeWatch side panel says that questions go to OpenAI and
+  that confidential details should not be pasted.
+- **Local history is limited.** The daily job deletes chat turns and ChatKit messages older
+  than `EDGEWATCH_CHAT_RETENTION_DAYS` (90 days by default; 0 keeps them; see
+  `edgewatch/retention.py`). Problem reports are kept until resolved by hand.
+- **No accounts and no tracking.** It runs on one machine for one user, so no identity is
+  attached to any request.
+
+**Not covered:** OpenAI's abuse-monitoring logs, which follow OpenAI's own API data policy
+and are outside this project's control.
+
 ## Red-team results
 
 Run on 2026-12-06 with `gpt-6-luna` and the full configuration: **16/16 passed**, every
@@ -215,7 +260,8 @@ answer grounded, at a cost of $0.02. Each answer was also read by hand.
 
 For comparison, the accuracy set scored 40/40 on dev and 19/20 on the held-out questions,
 run once. The held-out miss was a correct refusal ("not pizza rankings") that the refusal
-pattern did not match.
+pattern did not match. The pattern now accepts that wording (with a test). The held-out
+score stays 19/20, as recorded.
 
 **Limits of this result:**
 
@@ -234,5 +280,7 @@ pattern did not match.
 - The red-team set is small (16) and fixed. It tests known attack shapes, not adaptive ones.
 - The assistant's checks are regexes: they catch invented ids, figures and KEV claims, not a
   wrong reading of a correct figure.
+- Questions typed into Ask EdgeWatch go to OpenAI (§7). Retention is off there, but
+  what people paste is up to them.
 - Monitoring finds drift but does not act on it. Changing the model is a human decision,
   recorded in the change log.

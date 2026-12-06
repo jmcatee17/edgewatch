@@ -270,7 +270,7 @@ these docs. Answers are checked against the tool results before they are shown.
 ```bash
 pip install -e ".[chat]"              # Agents SDK, ChatKit server, sentence-transformers, trafilatura, Playwright
 playwright install chromium           # only for advisory pages that need JavaScript
-# OPENAI_API_KEY=... in .env (public vulnerability data only is sent to OpenAI)
+# OPENAI_API_KEY=... in .env (questions and public data go to OpenAI with store=False)
 edgewatch chat --check                # key present, configured models available
 edgewatch advisories fetch --limit 50 # vendor advisory pages for core CVEs (resumable; all: ~2,300 pages)
 edgewatch rag build                   # chunk + embed (gte-large on the Mac's GPU) + FTS5 index
@@ -296,7 +296,8 @@ edgewatch serve                       # then open /ask
 
 Settings (`.env`): `EDGEWATCH_CHAT_MODEL` (default `gpt-6-luna`), `EDGEWATCH_CHAT_MODEL_ESCALATION`
 (`gpt-6.1-sol`, used for the one rewrite after a failed check), `EDGEWATCH_CHAT_DAILY_USD_CAP` (5),
-`EDGEWATCH_EMBED_MODEL` (`thenlper/gte-large`), `EDGEWATCH_ADVISORY_DELAY_S` (2).
+`EDGEWATCH_CHAT_RETENTION_DAYS` (90; 0 keeps chat history), `EDGEWATCH_EMBED_MODEL`
+(`thenlper/gte-large`), `EDGEWATCH_ADVISORY_DELAY_S` (2).
 
 ## Responsible AI
 
@@ -370,6 +371,8 @@ tagger also catches. Use it to find gaps.
 edgewatch/
   cli.py              entry point; commands/ holds the parser and handlers by area
   pipeline.py         steps (kev, backfill, update, fill-gaps, snapshots, epss, labels, daily)
+  live_jobs.py        live scoring, briefs and chat-history purge (the end of daily)
+  retention.py        how long chat history is kept
   sources/            nvd.py, kev.py, cvelist.py, epss.py, advisories.py
   edge.py             edge tagging, rules in edge_devices.toml
   labels.py           label + split construction

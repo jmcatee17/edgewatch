@@ -96,12 +96,17 @@ def _record(name: str, fn):
     return run
 
 
+# OpenAI keeps no copy of the conversation (store=False); reasoning comes back encrypted so the
+# tool loop and the rewrite pass can send it back without server-side state.
+NO_RETENTION = {"store": False, "response_include": ["reasoning.encrypted_content"]}
+
+
 def build_agent(model=None, tools: dict | None = None):
     from agents import Agent, ModelSettings, function_tool
     fts = [function_tool(_record(n, f)) for n, f in (tools or TOOLS).items()]
     return Agent(name="Ask EdgeWatch", instructions=INSTRUCTIONS.format(today=date.today().isoformat()),
                  tools=fts, model=model or settings.chat_model,
-                 model_settings=ModelSettings(parallel_tool_calls=True))
+                 model_settings=ModelSettings(parallel_tool_calls=True, **NO_RETENTION))
 
 
 def _cost(model_name: str, inp: int, out: int) -> float:
