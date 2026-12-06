@@ -1,0 +1,84 @@
+# The gates from CLAUDE.md, on every push and pull request:
+#   quality  ruff, then Topos (all four pillars, .topos.toml allow entries applied)
+#   tests    pytest with the chat and encoder extras (CPU torch; mlx-lm is Apple-only, so
+#            the LLM tests skip, as they do in .venv)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOPOS_VERSION: v0.18.0
+  TOPOS_SHA256: aeffa847b8d5a3442335ab5ddf7baf6f71913b171eb60f7e7a0d399aedc6114f   # topos-linux-amd64, from krv-labs/homebrew-tap
+  GITNEXUS_VERSION: 1.6.8
+  RUFF_VERSION: 0.12.0
+
+jobs:
+  quality:
+    name: ruff + Topos
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: ruff
+        run: |
+          pip install "ruff==${RUFF_VERSION}"
+          ruff check edgewatch tests .github
+
+      - name: Install Topos and GitNexus
+        run: |
+          curl -fsSL -o topos "https://github.com/Krv-Labs/topos/releases/download/${TOPOS_VERSION}/topos-linux-amd64"
+          echo "${TOPOS_SHA256}  topos" | sha256sum --check
+          install -m 0755 topos /usr/local/bin/topos && rm topos
+          npm install --global "gitnexus@${GITNEXUS_VERSION}"
+          topos --version
+
+      - name: Dependency graph (COMPOSABLE)
+        run: topos depgraph generate
+
+      - name: Topos report
+        run: topos evaluate . -r || true      # human-readable summary; the next step decides
+
+      - name: Topos gate
+        run: |
+          topos evaluate . -r --json > "$RUNNER_TEMP/topos.json"
+          python .github/scripts/topos_gate.py "$RUNNER_TEMP/topos.json"
+
+  tests:
+    name: pytest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install
+        # sentence-transformers and playwright are left out: tests use the hash embedder and
+        # never open a browser. Torch is the CPU build (the encoder tests train a tiny model).
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]" "transformers>=5" "openai>=2" "openai-agents>=0.24" \
+            "openai-chatkit>=1.6" "trafilatura>=2" lxml_html_clean
+
+      - name: pytest
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m pytest -q

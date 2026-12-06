@@ -390,7 +390,8 @@ docs/                 ARCHITECTURE.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_
 ```
 
 Code quality: every file must pass the [Topos](https://github.com/Krv-Labs/topos) gates
-(`topos evaluate . -r`); see CLAUDE.md for the loop.
+(`topos evaluate . -r`); see CLAUDE.md for the loop. CI runs ruff, the Topos gate and the
+tests on every push and pull request (`.github/workflows/ci.yml`).
 
 ## Troubleshooting
 

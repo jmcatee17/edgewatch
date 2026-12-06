@@ -22,6 +22,10 @@ Loop for every file you write or change:
    except the acknowledged entries in `.topos.toml`.
 3. Run `ruff check edgewatch tests` and the tests under both environments (see below).
 
+CI (`.github/workflows/ci.yml`) runs the same gates on every push and pull request: ruff,
+`topos depgraph generate`, `topos evaluate . -r --json` checked by `.github/scripts/topos_gate.py`,
+and pytest on Linux with CPU torch and the chat extras (no sentence-transformers or mlx-lm).
+
 Notes:
 
 - **Complexity counts every branch.** Each `if`, loop, `and`/`or`, ternary, comprehension
@@ -30,7 +34,8 @@ Notes:
   runs of asserts.
 - **SECURE exceptions** go in `.topos.toml` as `[[secure.allow]]` entries with pattern, scope and
   reason, scoped to a single file. Only the MCP evaluator (`topos mcp`) applies them; the CLI
-  shows the raw verdict. Today there is one entry: `subprocess.Popen` in
+  shows the raw verdict. The CI gate script applies them too, and fails if the file gains
+another dangerous call. Today there is one entry: `subprocess.Popen` in
   `edgewatch/modeling/mlx_train.py`.
 - **COMPOSABLE:** when a file goes over 10, move a cohesive piece into its own module.
   Examples: `modeling/stored.py`, which was split out of `finaltest.py`, and

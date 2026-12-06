@@ -2,3 +2,5 @@
 models/
 data/
 tests/fixtures/
+# CI tooling: GitNexus skips dot-directories, so COMPOSABLE cannot score it (the script passes the other pillars)
+.github/
