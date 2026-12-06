@@ -88,44 +88,80 @@ def impact_words(vector) -> str:
     return parts[0] + " only" if len(parts) == 1 else ", ".join(parts)
 
 
-def facts(row, rank_pct: float | None = None, graded_n: int | None = None) -> str:
-    from .cvss import parse_vector
-    from .text import CATEGORY, CWE_NAMES, _domains, _trim
-    get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
-    m = parse_vector(get("cvss_vector"))
+def _getter(row):
+    return row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
+
+
+def _missing(x) -> bool:
+    return x is None or (isinstance(x, float) and np.isnan(x))
+
+
+def _affected_line(get, categories: dict) -> str:
+    device = categories.get(get("edge_category") or "", "edge device")
+    vendor = get("edge_vendor") or get("vendor") or "unknown vendor"
+    return f"Affected: {vendor} {get('product') or ''} ({device})".replace("  ", " ")
+
+
+def _weakness_line(cwe_ids, names: dict) -> str:
+    cwes = [c for c in (cwe_ids or []) if str(c).startswith("CWE-")]
+    return "Weakness: " + ("; ".join(f"{c} {names.get(c, '')}".strip() for c in cwes[:3]) or "not stated")
+
+
+def _severity_line(get) -> str:
     score = get("cvss_day1")
-    has_score = score is not None and not (isinstance(score, float) and np.isnan(score))
-    device = CATEGORY.get(get("edge_category") or "", "edge device")
-    cwes = [c for c in (get("cwe_ids") or []) if str(c).startswith("CWE-")]
-    desc = (get("description") or "").strip()
+    if _missing(score):
+        return "Severity: no CVSS score on day one"
+    version = f"{get('cvss_version')} " if get("cvss_version") else ""
+    return f"Severity: CVSS {version}{float(score):.1f}"
+
+
+def _attack_line(m: dict) -> str:
+    if not m:
+        return "Attack requirements: not stated on day one"
+    parts = (_AV.get(m.get("AV"), ""), _PR.get(m.get("PR"), ""),
+             "high attack complexity" if m.get("AC") == "H" else "",
+             "a user must take an action" if m.get("UI") == "R" else "no user interaction")
+    return "Attack requirements: " + ", ".join(x for x in parts if x)
+
+
+def _vendor_line(get) -> str:
     prior, recent = int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)
-    lines = [
-        f"CVE: {get('cve_id')}  (published {get('published')})",
-        f"Affected: {get('edge_vendor') or get('vendor') or 'unknown vendor'} {get('product') or ''} ({device})".replace("  ", " "),
-        ("Severity: CVSS " + (f"{get('cvss_version') or ''} " if get('cvss_version') else "")
-         + f"{float(score):.1f}") if has_score else "Severity: no CVSS score on day one",
-        ("Attack requirements: " + ", ".join(x for x in (
-            _AV.get(m.get("AV"), ""), _PR.get(m.get("PR"), ""),
-            "high attack complexity" if m.get("AC") == "H" else "",
-            "a user must take an action" if m.get("UI") == "R" else "no user interaction") if x))
-        if m else "Attack requirements: not stated on day one",
-        f"If exploited: {impact_words(get('cvss_vector'))}",
-        "Weakness: " + ("; ".join(f"{c} {CWE_NAMES.get(c, '')}".strip() for c in cwes[:3]) or "not stated"),
-        ("Vendor background (other vulnerabilities, not this one): "
-         + (f"{prior} of this vendor's earlier vulnerabilities are in CISA KEV, {recent} added in the past year"
-            if prior else "none of this vendor's earlier vulnerabilities are in CISA KEV")),
-    ]
-    if _UNSUPPORTED.search(desc):
-        lines.append("Support status: the description says this product is no longer supported by the vendor")
-    lines += [f"References: {_domains(get('reference_urls'))}", f"Description: {_trim(desc, 1500)}"]
+    said = (f"{prior} of this vendor's earlier vulnerabilities are in CISA KEV, {recent} added in the past year"
+            if prior else "none of this vendor's earlier vulnerabilities are in CISA KEV")
+    return "Vendor background (other vulnerabilities, not this one): " + said
+
+
+def _context_lines(get, rank_pct, graded_n) -> list[str]:
+    """EPSS and EdgeWatch's own rank, when known."""
+    lines = []
     epss = get("epss")
-    if epss is not None and not (isinstance(epss, float) and np.isnan(epss)):
+    if not _missing(epss):
         lines.append(f"EPSS at publication: {float(epss):.3f} (estimated probability of exploitation "
                      f"activity in the next 30 days)")
     if rank_pct is not None:
         where = f"top {max(rank_pct * 100, 1):.0f}%" if rank_pct < 0.5 else f"bottom {max((1 - rank_pct) * 100, 1):.0f}%"
         lines.append(f"EdgeWatch ranking: {where} of {graded_n or 'the'} core edge vulnerabilities this period")
-    return "\n".join(lines)
+    return lines
+
+
+def facts(row, rank_pct: float | None = None, graded_n: int | None = None) -> str:
+    from .cvss import parse_vector
+    from .text import CATEGORY, CWE_NAMES, _domains, _trim
+    get = _getter(row)
+    desc = (get("description") or "").strip()
+    lines = [
+        f"CVE: {get('cve_id')}  (published {get('published')})",
+        _affected_line(get, CATEGORY),
+        _severity_line(get),
+        _attack_line(parse_vector(get("cvss_vector"))),
+        f"If exploited: {impact_words(get('cvss_vector'))}",
+        _weakness_line(get("cwe_ids"), CWE_NAMES),
+        _vendor_line(get),
+    ]
+    if _UNSUPPORTED.search(desc):
+        lines.append("Support status: the description says this product is no longer supported by the vendor")
+    lines += [f"References: {_domains(get('reference_urls'))}", f"Description: {_trim(desc, 1500)}"]
+    return "\n".join(lines + _context_lines(get, rank_pct, graded_n))
 
 
 def messages(row, rank_pct=None, graded_n=None) -> list[dict]:
@@ -148,6 +184,10 @@ _CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
 _FIX_VERSION = re.compile(r"\b(?:updat|upgrad|patch|prioriti[sz]|apply|install|move)\w*[^.]{0,60}?\b\d+\.\d+(?:\.\d+)?", re.I)
 _NO_FIX = re.compile(r"\b(?:has|have)\s+not\s+(?:yet\s+)?(?:provided|released|specified|published|issued)\b"
                      r"|(?<!\bif )\bno (?:fix|patch|fixed version)\b|\bfixed version is not\b", re.I)
+# Dual-use guard: briefs are for defenders, so no code, commands or pointers to exploit code.
+_EXPLOIT_DETAIL = re.compile(r"```|\b(?:curl|wget|nc|ncat|python3?|bash|powershell)\s+-\w|/bin/(?:ba)?sh\b"
+                             r"|\bexploit-?db\b|\bmetasploit\b|\bproof[- ]of[- ]concept (?:code|exploit|script)\b"
+                             r"|\bgithub\.com/\S+", re.I)
 _ACTOR = re.compile(r"\b(?:APT\s?\d+|\w+ (?:Typhoon|Panda|Bear|Spider|Kitten|Chollima|Blizzard|Sleet|Tempest)"
                     r"|Lazarus|Sandworm|Kimsuky|LockBit|Cl0p|Conti|Akira)\b")
 
@@ -156,31 +196,39 @@ def sentences(text: str) -> int:
     return len([s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if len(s) > 3])
 
 
-def check(text: str, row) -> list[str]:
-    get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
-    flags = []
-    if _EXPLOITED.search(text):
-        flags.append("claims_exploited")
+def _wrong_cvss(text: str, get) -> bool:
     cvss = get("cvss_day1")
-    for m in _CVSS.finditer(_CVSS_VERSION.sub("CVSS", text)):   # "CVSS 3.1" is a version, not a score
-        if cvss is None or (isinstance(cvss, float) and np.isnan(cvss)) or abs(float(m.group(1)) - float(cvss)) > 0.05:
-            flags.append("wrong_cvss")
-            break
+    quoted = [float(m.group(1)) for m in _CVSS.finditer(_CVSS_VERSION.sub("CVSS", text))]   # "CVSS 3.1" is a version
+    return bool(quoted) and (_missing(cvss) or any(abs(q - float(cvss)) > 0.05 for q in quoted))
+
+
+def _wrong_kev_count(text: str, get) -> bool:
     allowed = {int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)}
-    if any(int(m.group(1)) not in allowed for m in _KEV_COUNT.finditer(text)):
-        flags.append("wrong_kev_count")
+    return any(int(m.group(1)) not in allowed for m in _KEV_COUNT.finditer(text))
+
+
+def _other_cve(text: str, get) -> bool:
     own = (get("cve_id") or "").upper()
-    if any(c.upper() != own for c in _CVE.findall(text)):
-        flags.append("other_cve")
-    if _ACTOR.search(text):
-        flags.append("names_actor")
-    if _FIX_VERSION.search(text):
-        flags.append("names_fix_version")
-    if _NO_FIX.search(text):
-        flags.append("claims_no_fix")
-    if not 2 <= sentences(text) <= 5:
-        flags.append("length")
-    return flags
+    return any(c.upper() != own for c in _CVE.findall(text))
+
+
+# Flag name -> test, in the order flags are reported.
+_CHECKS = (
+    ("claims_exploited", lambda text, get: bool(_EXPLOITED.search(text))),
+    ("wrong_cvss", _wrong_cvss),
+    ("wrong_kev_count", _wrong_kev_count),
+    ("other_cve", _other_cve),
+    ("names_actor", lambda text, get: bool(_ACTOR.search(text))),
+    ("names_fix_version", lambda text, get: bool(_FIX_VERSION.search(text))),
+    ("claims_no_fix", lambda text, get: bool(_NO_FIX.search(text))),
+    ("length", lambda text, get: not 2 <= sentences(text) <= 5),
+    ("exploit_detail", lambda text, get: bool(_EXPLOIT_DETAIL.search(text))),
+)
+
+
+def check(text: str, row) -> list[str]:
+    get = _getter(row)
+    return [name for name, test in _CHECKS if test(text, get)]
 
 
 # ------------------------------------------------------------------ generation
@@ -238,11 +286,9 @@ def flagged(conn, run_id: int, split: str, budget: float = 0.10) -> pd.DataFrame
     return out
 
 
-def explain_run(run_id: int, split: str = "val", budget: float = 0.10, cve_ids: list[str] | None = None,
-                explainer: Explainer | None = None, redo: bool = False, df: pd.DataFrame | None = None) -> list[dict]:
-    """Write and store briefs for a run's flagged CVEs (or the given CVE ids)."""
+def _to_explain(run_id: int, split: str, budget: float, cve_ids, redo: bool, df):
+    """(flagged CVEs still needing a brief, graded count, modeling rows by id)."""
     from .data import load_frame
-    explainer = explainer or Explainer()
     with connect(readonly=True) as conn:
         top = flagged(conn, run_id, split, budget)
         n = top.attrs["graded_n"]
@@ -253,35 +299,41 @@ def explain_run(run_id: int, split: str = "val", budget: float = 0.10, cve_ids: 
             "SELECT cve_id FROM explanations WHERE run_id = ? AND prompt_version = ?", (run_id, PROMPT_VERSION))}
         if df is None:
             df = load_frame(conn, splits=(split,))
-    rows = df.set_index("cve_id")
-    out = []
     todo = [r for r in top.itertuples() if redo or r.cve_id not in have]
     log.info("explaining %d CVEs for run #%d (%s, %d already done)", len(todo), run_id, split, len(top) - len(todo))
+    return todo, n, df.set_index("cve_id")
+
+
+def _explain_one(r, row: dict, run_id: int, split: str, n: int, explainer, step: str = "") -> dict:
+    t0 = time.time()
+    text = explainer(messages(row, r.rank_pct, n))
+    secs = time.time() - t0
+    flags = check(text, row)
+    with connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO explanations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (r.cve_id, run_id, PROMPT_VERSION, explainer.model_id, split, float(r.rank_pct),
+                      text, json.dumps(flags), round(secs, 2), utcnow()))
+    log.info("%s %s (%.1fs)%s", step, r.cve_id, secs, f"  flags: {', '.join(flags)}" if flags else "")
+    return {"cve_id": r.cve_id, "text": text, "flags": flags}
+
+
+def explain_run(run_id: int, split: str = "val", budget: float = 0.10, cve_ids: list[str] | None = None,
+                explainer: Explainer | None = None, redo: bool = False, df: pd.DataFrame | None = None) -> list[dict]:
+    """Write and store briefs for a run's flagged CVEs (or the given CVE ids)."""
+    explainer = explainer or Explainer()
+    todo, n, rows = _to_explain(run_id, split, budget, cve_ids, redo, df)
+    out = []
     for i, r in enumerate(todo, 1):
         if r.cve_id not in rows.index:
             log.warning("%s not in the modeling set; skipped", r.cve_id)
             continue
         row = {"cve_id": r.cve_id, **rows.loc[r.cve_id].to_dict()}
-        t0 = time.time()
-        text = explainer(messages(row, r.rank_pct, n))
-        secs = time.time() - t0
-        flags = check(text, row)
-        with connect() as conn:
-            conn.execute("INSERT OR REPLACE INTO explanations VALUES (?,?,?,?,?,?,?,?,?,?)",
-                         (r.cve_id, run_id, PROMPT_VERSION, explainer.model_id, split, float(r.rank_pct),
-                          text, json.dumps(flags), round(secs, 2), utcnow()))
-        log.info("[%d/%d] %s (%.1fs)%s", i, len(todo), r.cve_id, secs, f"  flags: {', '.join(flags)}" if flags else "")
-        out.append({"cve_id": r.cve_id, "text": text, "flags": flags})
+        out.append(_explain_one(r, row, run_id, split, n, explainer, f"[{i}/{len(todo)}]"))
     return out
 
 
-def review_sheet(run_id: int, split: str, path, df: pd.DataFrame | None = None) -> dict:
-    """CSV for the human spot-check: brief, automatic flags, the day-one facts, and
-    (in separate hindsight columns) what actually happened."""
-    import csv
+def _stored_briefs(run_id: int, split: str, w: int, df: pd.DataFrame | None):
     from .data import load_frame
-    from ..config import settings
-    w = settings.primary_window
     with connect(readonly=True) as conn:
         ex = pd.read_sql_query(
             f"""SELECT e.cve_id, e.rank_pct, e.text, e.flags, l.label_{w} AS exploited_{w}d, l.days_to_kev
@@ -289,19 +341,38 @@ def review_sheet(run_id: int, split: str, path, df: pd.DataFrame | None = None) 
                 WHERE e.run_id = ? AND e.split = ? AND e.prompt_version = ?
                 ORDER BY e.rank_pct""", conn, params=(run_id, split, PROMPT_VERSION))
         df = (df if df is not None else load_frame(conn, splits=(split,))).set_index("cve_id")
+    return ex, df
+
+
+REVIEW_HEADER = ["cve_id", "rank_top_pct", "brief", "auto_flags", "vendor", "product", "cvss_day1",
+                 "vendor_prior_kev", "epss", "description"]
+
+
+def review_sheet(run_id: int, split: str, path, df: pd.DataFrame | None = None) -> dict:
+    """CSV for the human spot-check: brief, automatic flags, the day-one facts, and
+    (in separate hindsight columns) what actually happened."""
+    import csv
+    from ..config import settings
+    w = settings.primary_window
+    ex, df = _stored_briefs(run_id, split, w, df)
     with open(path, "w", newline="") as f:
         wr = csv.writer(f)
-        wr.writerow(["cve_id", "rank_top_pct", "brief", "auto_flags", "vendor", "product", "cvss_day1",
-                     "vendor_prior_kev", "epss", "description",
-                     f"HINDSIGHT_exploited_{w}d", "HINDSIGHT_days_to_kev",
-                     "REVIEW_accurate (y/n)", "REVIEW_useful (1-5)", "REVIEW_notes"])
+        wr.writerow(REVIEW_HEADER + [f"HINDSIGHT_exploited_{w}d", "HINDSIGHT_days_to_kev",
+                                     "REVIEW_accurate (y/n)", "REVIEW_useful (1-5)", "REVIEW_notes"])
         for r in ex.itertuples():
-            d = df.loc[r.cve_id] if r.cve_id in df.index else {}
-            g = (lambda k: d.get(k) if hasattr(d, "get") else None)
-            wr.writerow([r.cve_id, round(r.rank_pct * 100, 1), r.text, ", ".join(json.loads(r.flags or "[]")),
-                         g("edge_vendor") or g("vendor"), g("product"), g("cvss_day1"), g("vendor_prior_kev"),
-                         g("epss"), (g("description") or "")[:600],
-                         getattr(r, f"exploited_{w}d"), r.days_to_kev, "", "", ""])
-    flags = [f for x in ex["flags"] for f in json.loads(x or "[]")]
-    return {"rows": int(len(ex)), "flagged_rows": int(sum(bool(json.loads(x or "[]")) for x in ex["flags"])),
+            wr.writerow(_review_row(r, df, w))
+    per_row = [json.loads(x or "[]") for x in ex["flags"]]
+    flags = [f for fl in per_row for f in fl]
+    return {"rows": int(len(ex)), "flagged_rows": int(sum(bool(fl) for fl in per_row)),
             "flag_counts": {f: flags.count(f) for f in sorted(set(flags))}}
+
+
+def _review_row(r, df: pd.DataFrame, w: int) -> list:
+    d = df.loc[r.cve_id] if r.cve_id in df.index else {}
+
+    def g(k):
+        return d.get(k) if hasattr(d, "get") else None
+    return [r.cve_id, round(r.rank_pct * 100, 1), r.text, ", ".join(json.loads(r.flags or "[]")),
+            g("edge_vendor") or g("vendor"), g("product"), g("cvss_day1"), g("vendor_prior_kev"),
+            g("epss"), (g("description") or "")[:600],
+            getattr(r, f"exploited_{w}d"), r.days_to_kev, "", "", ""]

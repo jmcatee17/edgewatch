@@ -82,63 +82,92 @@ def _rank(conn, run_id: int, split: str, cve_id: str) -> dict | None:
 
 # ------------------------------------------------------------------ get_cve
 
+def _field(row, key: str):
+    """row[key], or None when there is no row."""
+    return row[key] if row else None
+
+
+def _cve_rows(conn, cve_id: str) -> dict:
+    one = lambda sql: conn.execute(sql, (cve_id,)).fetchone()  # noqa: E731
+    return {
+        "cve": one("SELECT * FROM cves WHERE cve_id = ?"),
+        "label": one("SELECT * FROM labels WHERE cve_id = ?"),
+        "snap": one("SELECT * FROM cve_snapshots WHERE cve_id = ?"),
+        "epss": one("SELECT epss, percentile, score_date FROM epss_at_publication WHERE cve_id = ?"),
+        "kev": one("SELECT date_added, vulnerability_name, short_description, required_action, "
+                   "known_ransomware FROM kev WHERE cve_id = ?"),
+        "brief": one("""SELECT text, prompt_version, run_id FROM explanations WHERE cve_id = ?
+                        ORDER BY CAST(prompt_version AS INTEGER) DESC, created_at DESC LIMIT 1"""),
+    }
+
+
+def _model_scores(conn, split: str | None, cve_id: str) -> dict:
+    """Score and rank by each frozen role (active, shadow, epss, cvss)."""
+    if not split:
+        return {}
+    ranked = ((role, info, _rank(conn, info["run_id"], split, cve_id)) for role, info in _roles(conn).items())
+    return {role: {"model": info["model"], **r} for role, info, r in ranked if r}
+
+
+def _cwe_ids(c, snap) -> list:
+    if snap and snap["cwe_ids"]:
+        return json.loads(snap["cwe_ids"])
+    return json.loads(c["cwe_ids"] or "[]")
+
+
+def _day_one(r: dict, ctx: dict) -> dict:
+    c, snap, ep = r["cve"], r["snap"], r["epss"]
+    desc = (snap["description"] if snap and snap["description"] else c["description_current"]) or ""
+    return {
+        "source": _field(snap, "snapshot_source"),
+        "description": desc[:1500],
+        "cvss_version": (snap or c)["cvss_version"],
+        "cvss_vector": (snap or c)["cvss_vector"],
+        "cvss_score_current": _clean(c["cvss_score"]),
+        "cwe_ids": _cwe_ids(c, snap),
+        "epss_at_publication": _clean(_field(ep, "epss")),
+        "epss_score_date": _field(ep, "score_date"),
+        "publication_context": ctx,
+    }
+
+
+def _hindsight(lab, kev) -> dict:
+    w = settings.primary_window
+    return {
+        "in_kev": bool(kev) or bool(lab and lab["kev_date_added"]),
+        "kev_date_added": kev["date_added"] if kev else _field(lab, "kev_date_added"),
+        "days_to_kev": _clean(_field(lab, "days_to_kev")),
+        f"exploited_within_{w}d_label": _clean(_field(lab, f"label_{w}")),
+        "kev_name": _field(kev, "vulnerability_name"),
+        "kev_required_action": _field(kev, "required_action"),
+        "known_ransomware": _field(kev, "known_ransomware"),
+    }
+
+
 def get_cve(cve_id: str) -> dict:
     """Everything EdgeWatch knows about one CVE: day-one facts, scores and ranks by
     each frozen model, the written brief, and (labelled as hindsight) KEV status."""
     cve_id = cve_id.strip().upper()
-    w = settings.primary_window
     with connect(readonly=True) as conn:
-        c = conn.execute("SELECT * FROM cves WHERE cve_id = ?", (cve_id,)).fetchone()
+        r = _cve_rows(conn, cve_id)
+        c, lab = r["cve"], r["label"]
         if not c:
             return {"found": False, "cve_id": cve_id, "note": "not in the EdgeWatch database"}
-        lab = conn.execute("SELECT * FROM labels WHERE cve_id = ?", (cve_id,)).fetchone()
-        snap = conn.execute("SELECT * FROM cve_snapshots WHERE cve_id = ?", (cve_id,)).fetchone()
-        ep = conn.execute("SELECT epss, percentile, score_date FROM epss_at_publication WHERE cve_id = ?",
-                          (cve_id,)).fetchone()
-        kev = conn.execute("SELECT date_added, vulnerability_name, short_description, required_action, "
-                           "known_ransomware FROM kev WHERE cve_id = ?", (cve_id,)).fetchone()
-        split = lab["split"] if lab else None
-        scores = {}
-        if split:
-            for role, info in _roles(conn).items():
-                r = _rank(conn, info["run_id"], split, cve_id)
-                if r:
-                    scores[role] = {"model": info["model"], **r}
-        brief = conn.execute(
-            """SELECT text, prompt_version, run_id FROM explanations WHERE cve_id = ?
-               ORDER BY CAST(prompt_version AS INTEGER) DESC, created_at DESC LIMIT 1""", (cve_id,)).fetchone()
+        split = _field(lab, "split")
+        scores = _model_scores(conn, split, cve_id)
         vendor = c["edge_vendor"] or c["vendor"]
-        pub = (lab["published"] if lab else c["published"])[:10]
+        pub = (lab or c)["published"][:10]
         ctx = publication_context(conn, vendor, pub, cve_id)
-    desc = (snap["description"] if snap and snap["description"] else c["description_current"]) or ""
-    out = {
+    brief = r["brief"]
+    return {
         "found": True, "cve_id": cve_id, "published": pub,
         "vendor": vendor, "product": c["product"], "device_category": c["edge_category"],
-        "segment": lab["segment"] if lab else None, "split": split,
-        "day_one": {
-            "source": snap["snapshot_source"] if snap else None,
-            "description": desc[:1500],
-            "cvss_version": snap["cvss_version"] if snap else c["cvss_version"],
-            "cvss_vector": snap["cvss_vector"] if snap else c["cvss_vector"],
-            "cvss_score_current": _clean(c["cvss_score"]),
-            "cwe_ids": json.loads(snap["cwe_ids"]) if snap and snap["cwe_ids"] else json.loads(c["cwe_ids"] or "[]"),
-            "epss_at_publication": _clean(ep["epss"]) if ep else None,
-            "epss_score_date": ep["score_date"] if ep else None,
-            "publication_context": ctx,
-        },
+        "segment": _field(lab, "segment"), "split": split,
+        "day_one": _day_one(r, ctx),
         "scores": scores,
         "brief": {"text": brief["text"], "prompt_version": brief["prompt_version"]} if brief else None,
-        "hindsight": {
-            "in_kev": bool(kev) or bool(lab and lab["kev_date_added"]),
-            "kev_date_added": kev["date_added"] if kev else (lab["kev_date_added"] if lab else None),
-            "days_to_kev": _clean(lab["days_to_kev"]) if lab else None,
-            f"exploited_within_{w}d_label": _clean(lab[f"label_{w}"]) if lab else None,
-            "kev_name": kev["vulnerability_name"] if kev else None,
-            "kev_required_action": kev["required_action"] if kev else None,
-            "known_ransomware": kev["known_ransomware"] if kev else None,
-        },
+        "hindsight": _hindsight(lab, r["kev"]),
     }
-    return out
 
 
 def publication_context(conn, vendor: str | None, published: str, cve_id: str | None = None) -> dict:
@@ -157,6 +186,44 @@ def publication_context(conn, vendor: str | None, published: str, cve_id: str | 
 
 
 # ------------------------------------------------------------------ search_cves
+
+_LIKE = lambda v: f"%{v.lower()}%"  # noqa: E731
+# (argument, SQL condition, parameter values) for search_cves
+_CVE_FILTERS = (
+    ("vendor", "(LOWER(c.edge_vendor) LIKE ? OR LOWER(c.vendor) LIKE ?)", lambda v: [_LIKE(v)] * 2),
+    ("product", "LOWER(c.product) LIKE ?", lambda v: [_LIKE(v)]),
+    ("category", "c.edge_category = ?", lambda v: [v]),
+    ("published_from", "l.published >= ?", lambda v: [v]),
+    ("published_to", "l.published <= ?", lambda v: [v + "T99"]),
+)
+
+
+def _cve_filters(segment, vendor, product, category, published_from, published_to, in_kev):
+    given = {"vendor": vendor, "product": product, "category": category,
+             "published_from": published_from, "published_to": published_to}
+    where, params = ["l.segment = ?"], [segment]
+    for arg, sql, values in _CVE_FILTERS:
+        if given[arg]:
+            where.append(sql)
+            params += values(given[arg])
+    if in_kev is not None:
+        where.append("k.cve_id IS " + ("NOT NULL" if in_kev else "NULL"))
+    return where, params
+
+
+def _only_flagged(conn, df: pd.DataFrame, flagged_by: str):
+    """Rows flagged by a frozen role among live CVEs, best first; an error dict for an unknown role."""
+    r = _roles(conn).get(flagged_by)
+    if not r:
+        return {"error": f"no frozen role {flagged_by!r}; roles: {list(_roles(conn))}"}
+    from ..production import flagged_live
+    g = flagged_live(conn, r["run_id"])
+    g = g[g["flagged"]]
+    df = df[df["cve_id"].isin(set(g["cve_id"]))]
+    df = df.merge(g[["cve_id", "pct"]], on="cve_id")
+    df["top_pct"] = ((1 - df["pct"]) * 100 + 0.5).round(1)
+    return df.drop(columns=["pct"]).sort_values("top_pct")
+
 
 def search_cves(vendor: str | None = None, product: str | None = None, category: str | None = None,
                 published_from: str | None = None, published_to: str | None = None,
@@ -177,24 +244,7 @@ def search_cves(vendor: str | None = None, product: str | None = None, category:
         limit: maximum rows returned (at most 50).
     """
     limit = max(1, min(int(limit or 20), MAX_ROWS))
-    where, params = ["l.segment = ?"], [segment]
-    if vendor:
-        where.append("(LOWER(c.edge_vendor) LIKE ? OR LOWER(c.vendor) LIKE ?)")
-        params += [f"%{vendor.lower()}%"] * 2
-    if product:
-        where.append("LOWER(c.product) LIKE ?")
-        params.append(f"%{product.lower()}%")
-    if category:
-        where.append("c.edge_category = ?")
-        params.append(category)
-    if published_from:
-        where.append("l.published >= ?")
-        params.append(published_from)
-    if published_to:
-        where.append("l.published <= ?")
-        params.append(published_to + "T99")
-    if in_kev is not None:
-        where.append("k.cve_id IS " + ("NOT NULL" if in_kev else "NULL"))
+    where, params = _cve_filters(segment, vendor, product, category, published_from, published_to, in_kev)
     with connect(readonly=True) as conn:
         q = f"""SELECT l.cve_id, substr(l.published, 1, 10) AS published, c.edge_vendor AS vendor, c.product,
                        c.edge_category AS category, c.cvss_score, e.epss, k.date_added AS kev_date_added
@@ -203,22 +253,27 @@ def search_cves(vendor: str | None = None, product: str | None = None, category:
                 WHERE {' AND '.join(where)} ORDER BY l.published DESC"""
         df = pd.read_sql_query(q, conn, params=params)
         if flagged_by:
-            r = _roles(conn).get(flagged_by)
-            if not r:
-                return {"error": f"no frozen role {flagged_by!r}; roles: {list(_roles(conn))}"}
-            from ..production import flagged_live
-            g = flagged_live(conn, r["run_id"])
-            g = g[g["flagged"]]
-            df = df[df["cve_id"].isin(set(g["cve_id"]))]
-            df = df.merge(g[["cve_id", "pct"]], on="cve_id")
-            df["top_pct"] = ((1 - df["pct"]) * 100 + 0.5).round(1)
-            df = df.drop(columns=["pct"]).sort_values("top_pct")
+            df = _only_flagged(conn, df, flagged_by)
+            if isinstance(df, dict):
+                return df
     rows = [_row(r) for r in df.head(limit).to_dict("records")]
     return {"total": int(len(df)), "returned": len(rows), "rows": rows,
             "note": "kev_date_added is hindsight (when CISA listed it), not a day-one fact"}
 
 
 # ------------------------------------------------------------------ todays_queue
+
+_QUEUE_KEEP = ("cve_id", "published", "edge_vendor", "product", "edge_category", "cvss_base", "epss",
+               "active_pct", "active_flagged", "shadow_pct", "shadow_flagged", "kev_date_added", "brief")
+
+
+def _queue_row(r: dict) -> dict:
+    x = {k: _clean(r.get(k)) for k in _QUEUE_KEEP}
+    for k in ("active_pct", "shadow_pct"):
+        if x.get(k) is not None:
+            x[k.replace("_pct", "_top_pct")] = round((1 - x.pop(k)) * 100 + 0.5, 1)
+    return x
+
 
 def todays_queue(days: int = 14, flagged_only: bool = True, limit: int = 25) -> dict:
     """The ranked queue on Today's brief: live core CVEs from the last `days`, ranked by the
@@ -238,15 +293,7 @@ def todays_queue(days: int = 14, flagged_only: bool = True, limit: int = 25) -> 
     n_all = len(rows)
     if flagged_only:
         rows = [r for r in rows if r.get("active_flagged")]
-    keep = ("cve_id", "published", "edge_vendor", "product", "edge_category", "cvss_base", "epss",
-            "active_pct", "active_flagged", "shadow_pct", "shadow_flagged", "kev_date_added", "brief")
-    out = []
-    for r in rows[: max(1, min(int(limit or 25), MAX_ROWS))]:
-        x = {k: _clean(r.get(k)) for k in keep}
-        for k in ("active_pct", "shadow_pct"):
-            if x.get(k) is not None:
-                x[k.replace("_pct", "_top_pct")] = round((1 - x.pop(k)) * 100 + 0.5, 1)
-        out.append(x)
+    out = [_queue_row(r) for r in rows[: max(1, min(int(limit or 25), MAX_ROWS))]]
     return {"production": b.get("frozen"), "days": days, "flagged_only": flagged_only,
             "total": len(rows), "published_in_window": n_all, "awaiting_score": awaiting, "rows": out,
             "scored_at": b.get("scored_at"),
@@ -361,6 +408,48 @@ def vendor_history(vendor: str, as_of: str | None = None, days: int = 365) -> di
 
 # ------------------------------------------------------------------ scorecard
 
+def _live_scorecard(conn) -> dict:
+    from ..production import scorecard as live
+    sc = live(conn)
+    for r in sc["rows"]:
+        r.pop("flagged_in_kev", None)
+    return {"split": "live", **sc,
+            "note": "recall_at_10pct = share of exploited CVEs the model put in its top 10%"}
+
+
+def _test_row(v: dict) -> dict:
+    out = {k: x for k, x in v.items() if k != "vs_epss"}
+    if v.get("vs_epss"):
+        out |= {"vs_epss_diff": v["vs_epss"]["diff"], "vs_epss_90pct_range": v["vs_epss"]["range"]}
+    return out
+
+
+def _test_scorecard(conn) -> dict:
+    f = json.loads(get_state(conn, "final_scored") or "null")
+    if not f:
+        return {"split": "test", "note": "the test split has not been scored"}
+    return {"split": "test", "scored_at": f["scored_at"],
+            "rows": {k: _test_row(v) for k, v in f["rows"].items()},
+            "note": "scored once after freezing; models active and shadow as frozen at that time"}
+
+
+def _rolling_row(n: str, m: dict) -> dict:
+    p = m.get("pooled") or {}
+    vs = m.get("vs_epss") or {}
+    return {"model": n, "recall_at_10pct": p.get("recall_at_10pct"), "avg_precision": p.get("avg_precision"),
+            "vs_epss_diff": vs.get("diff"), "vs_epss_90pct_range": vs.get("range")}
+
+
+def _rolling_scorecard(conn) -> dict:
+    rep = json.loads(get_state(conn, "rolling_report") or "null")
+    if not rep:
+        return {"split": "rolling", "note": "no rolling evaluation stored"}
+    rows = sorted((_rolling_row(n, m) for n, m in rep["models"].items()),
+                  key=lambda r: -(r["recall_at_10pct"] or 0))
+    return {"split": "rolling", "folds": [{k: f[k] for k in ("name", "n", "positives")} for f in rep["folds"]],
+            "rows": rows}
+
+
 def scorecard(split: str = "live") -> dict:
     """Model accuracy: 'live' (frozen models on live CVEs with closed 30-day windows), 'test'
     (the one-time test split) or 'rolling' (the four half-year folds used for selection).
@@ -368,54 +457,35 @@ def scorecard(split: str = "live") -> dict:
     Args:
         split: live, test or rolling.
     """
+    view = {"live": _live_scorecard, "test": _test_scorecard}.get(split, _rolling_scorecard)
     with connect(readonly=True) as conn:
-        if split == "live":
-            from ..production import scorecard as live
-            sc = live(conn)
-            for r in sc["rows"]:
-                r.pop("flagged_in_kev", None)
-            return {"split": "live", **sc,
-                    "note": "recall_at_10pct = share of exploited CVEs the model put in its top 10%"}
-        if split == "test":
-            f = json.loads(get_state(conn, "final_scored") or "null")
-            if not f:
-                return {"split": "test", "note": "the test split has not been scored"}
-            return {"split": "test", "scored_at": f["scored_at"],
-                    "rows": {k: {kk: vv for kk, vv in v.items() if kk != "vs_epss"} | (
-                        {"vs_epss_diff": v["vs_epss"]["diff"], "vs_epss_90pct_range": v["vs_epss"]["range"]}
-                        if v.get("vs_epss") else {}) for k, v in f["rows"].items()},
-                    "note": "scored once after freezing; models active and shadow as frozen at that time"}
-        rep = json.loads(get_state(conn, "rolling_report") or "null")
-        if not rep:
-            return {"split": "rolling", "note": "no rolling evaluation stored"}
-        rows = []
-        for n, m in rep["models"].items():
-            p = m.get("pooled") or {}
-            rows.append({"model": n, "recall_at_10pct": p.get("recall_at_10pct"),
-                         "avg_precision": p.get("avg_precision"),
-                         "vs_epss_diff": (m.get("vs_epss") or {}).get("diff"),
-                         "vs_epss_90pct_range": (m.get("vs_epss") or {}).get("range")})
-        rows.sort(key=lambda r: -(r["recall_at_10pct"] or 0))
-        return {"split": "rolling", "folds": [{k: f[k] for k in ("name", "n", "positives")} for f in rep["folds"]],
-                "rows": rows}
+        return view(conn)
 
 
 # ------------------------------------------------------------------ model_info
 
+def _production(f: dict) -> dict:
+    return {"active": f["active"]["model"], "shadow": (f.get("shadow") or {}).get("model"),
+            "frozen_at": f["frozen_at"]}
+
+
+def _promotion(f: dict | None) -> dict:
+    promo = (f or {}).get("promotion") or {}
+    return promo and {k: promo.get(k) for k in ("type", "at", "reason", "previous_active", "rule_met")}
+
+
 def model_info() -> dict:
     """Which models are in production and shadow, why, the selection and promotion rules,
     and the current health checks (including EPSS drift)."""
-    from ..modeling.selection import PROMOTION_RULE
-    from ..production import health
+    from ..modeling.promotion import PROMOTION_RULE
+    from ..health import health
     with connect(readonly=True) as conn:
         f = json.loads(get_state(conn, "frozen") or "null")
         sel = json.loads(get_state(conn, "selection") or "null")
         h = health(conn)
-    promo = (f or {}).get("promotion") or {}
     return {
-        "production": f and {"active": f["active"]["model"], "shadow": (f.get("shadow") or {}).get("model"),
-                             "frozen_at": f["frozen_at"]},
-        "promotion": promo and {k: promo.get(k) for k in ("type", "at", "reason", "previous_active", "rule_met")},
+        "production": f and _production(f),
+        "promotion": _promotion(f),
         "selection_rule": ("pooled recall at a 10% review budget over 4 half-year folds (2023H2-2025H1); "
                            "a learned model must beat EPSS by the paired check (90% range above zero), "
                            "otherwise the best baseline stays active"),

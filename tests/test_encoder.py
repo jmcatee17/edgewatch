@@ -1,6 +1,7 @@
 """Text rendering (always) and an end-to-end encoder run with a tiny, randomly
 initialized ModernBERT (only when torch + transformers are installed)."""
 from datetime import date, timedelta
+from importlib.util import find_spec
 
 import numpy as np
 import pandas as pd
@@ -44,8 +45,7 @@ def test_text_handles_missing_values():
 # ------------------------------------------------------------------ end to end with a tiny model
 
 needs_torch = pytest.mark.skipif(
-    __import__("importlib.util").util.find_spec("torch") is None
-    or __import__("importlib.util").util.find_spec("transformers") is None,
+    find_spec("torch") is None or find_spec("transformers") is None,
     reason="torch/transformers not installed")
 
 

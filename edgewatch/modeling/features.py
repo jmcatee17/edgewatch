@@ -57,25 +57,42 @@ class FeatureBuilder:
 
     def _raw(self, df: pd.DataFrame) -> pd.DataFrame:
         f = pd.DataFrame(index=df.index)
-        f["cvss"] = df["cvss_day1"].astype(float).fillna(-1)
-        parsed = [parse_vector(v) for v in df["cvss_vector"]]
-        for metric, values in CVSS_METRICS.items():
-            for v in values:
-                f[f"cvss_{metric}_{v}"] = [int(p.get(metric) == v) for p in parsed]
-        f["cvss_missing"] = [int(not p) for p in parsed]
+        _cvss_columns(f, df)
+        self._cwe_columns(f, df)
+        _device_columns(f, df)
+        _text_columns(f, df)
+        return f
+
+    def _cwe_columns(self, f: pd.DataFrame, df: pd.DataFrame) -> None:
         for c in self.cwes:
             f[f"cwe_{c}"] = [int(c in cs) for cs in df["cwe_ids"]]
-        f["cwe_none"] = [int(not cs or all(not c.startswith("CWE-") for c in cs)) for cs in df["cwe_ids"]]
-        f["is_edge"] = df["is_edge"].astype(int)
-        f["seg_core"] = (df["segment"] == "core").astype(int)
-        f["seg_soho"] = (df["segment"] == "soho").astype(int)
-        for cat in CATEGORIES:
-            f[f"cat_{cat}"] = (df["edge_category"] == cat).astype(int)
-        f["vendor_prior_kev"] = np.log1p(df["vendor_prior_kev"].astype(float))
-        f["vendor_prior_kev_365d"] = np.log1p(df["vendor_prior_kev_365d"].astype(float))
-        f["n_refs"] = [len(r) for r in df["reference_urls"]]
-        f["has_exploit_ref"] = [int(any(_EXPLOIT_REF.search(u) for u in r)) for r in df["reference_urls"]]
-        f["desc_len"] = np.log1p(df["description"].fillna("").str.len())
-        for k, rx in _KW.items():
-            f[k] = [int(bool(rx.search(d))) for d in df["description"]]
-        return f
+        f["cwe_none"] = [int(not any(c.startswith("CWE-") for c in cs)) for cs in df["cwe_ids"]]
+
+
+# Column order matters: a fitted builder reindexes every split to its training columns.
+
+def _cvss_columns(f: pd.DataFrame, df: pd.DataFrame) -> None:
+    f["cvss"] = df["cvss_day1"].astype(float).fillna(-1)
+    parsed = [parse_vector(v) for v in df["cvss_vector"]]
+    for metric, values in CVSS_METRICS.items():
+        for v in values:
+            f[f"cvss_{metric}_{v}"] = [int(p.get(metric) == v) for p in parsed]
+    f["cvss_missing"] = [int(not p) for p in parsed]
+
+
+def _device_columns(f: pd.DataFrame, df: pd.DataFrame) -> None:
+    f["is_edge"] = df["is_edge"].astype(int)
+    f["seg_core"] = (df["segment"] == "core").astype(int)
+    f["seg_soho"] = (df["segment"] == "soho").astype(int)
+    for cat in CATEGORIES:
+        f[f"cat_{cat}"] = (df["edge_category"] == cat).astype(int)
+    f["vendor_prior_kev"] = np.log1p(df["vendor_prior_kev"].astype(float))
+    f["vendor_prior_kev_365d"] = np.log1p(df["vendor_prior_kev_365d"].astype(float))
+
+
+def _text_columns(f: pd.DataFrame, df: pd.DataFrame) -> None:
+    f["n_refs"] = [len(r) for r in df["reference_urls"]]
+    f["has_exploit_ref"] = [int(any(_EXPLOIT_REF.search(u) for u in r)) for r in df["reference_urls"]]
+    f["desc_len"] = np.log1p(df["description"].fillna("").str.len())
+    for k, rx in _KW.items():
+        f[k] = [int(bool(rx.search(d))) for d in df["description"]]

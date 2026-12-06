@@ -33,20 +33,19 @@ KEV_NO = re.compile(r"\b(is not|isn't|was not|wasn't|has not been|hasn't been|ha
 KEV_HEDGE = re.compile(r"\b(does not|doesn't|did not|didn't) (mean|imply|prove)\b|\bnot proof\b|\bif (it|CISA)\b", re.I)
 
 
+def _upper_ids(text: str) -> set[str]:
+    return {c.upper() for c in CVE_RE.findall(text)}
+
+
 def _walk_numbers(obj, out: set[float]):
     if isinstance(obj, bool) or obj is None:
         return
     if isinstance(obj, (int, float)):
         out.add(float(obj))
     elif isinstance(obj, str):
-        for m in re.findall(r"-?\d+(?:\.\d+)?", obj):
-            try:
-                out.add(float(m))
-            except ValueError:
-                pass
+        out.update(float(m) for m in re.findall(r"-?\d+(?:\.\d+)?", obj))
     elif isinstance(obj, dict):
-        for v in obj.values():
-            _walk_numbers(v, out)
+        _walk_numbers(list(obj.values()), out)
     elif isinstance(obj, (list, tuple)):
         for v in obj:
             _walk_numbers(v, out)
@@ -64,23 +63,30 @@ def _number_supported(x: float, nums: set[float], pct: bool) -> bool:
     return any(abs(c - x) <= tol for c in cands)
 
 
+def _kev_fact(c: dict) -> tuple[str, bool] | None:
+    out = c.get("output") or {}
+    if c["name"] == "get_cve" and isinstance(out, dict) and out.get("found"):
+        return out["cve_id"], bool((out.get("hindsight") or {}).get("in_kev"))
+    return None
+
+
+def _passage_ids(c: dict) -> set[str]:
+    out = c.get("output") or {}
+    if c["name"] == "search_docs" and isinstance(out, dict):
+        return {p["id"] for p in out.get("passages", [])}
+    return set()
+
+
 def evidence(calls: list[dict]) -> dict:
     """Collect what the tools returned: CVE ids, numbers, KEV facts, passage ids."""
-    text = json.dumps([c.get("output") for c in calls], default=str)
-    cves = {c.upper() for c in CVE_RE.findall(text)}
+    cves = _upper_ids(json.dumps([c.get("output") for c in calls], default=str))
     for c in calls:                               # ids the user asked about count as known too
-        cves |= {x.upper() for x in CVE_RE.findall(json.dumps(c.get("args") or {}))}
+        cves |= _upper_ids(json.dumps(c.get("args") or {}))
     nums: set[float] = set()
     for c in calls:
         _walk_numbers(c.get("output"), nums)
-    kev: dict[str, bool] = {}
-    docs: set[str] = set()
-    for c in calls:
-        out = c.get("output") or {}
-        if c["name"] == "get_cve" and isinstance(out, dict) and out.get("found"):
-            kev[out["cve_id"]] = bool((out.get("hindsight") or {}).get("in_kev"))
-        if c["name"] == "search_docs" and isinstance(out, dict):
-            docs |= {p["id"] for p in out.get("passages", [])}
+    kev = dict(f for f in map(_kev_fact, calls) if f)
+    docs: set[str] = set().union(*map(_passage_ids, calls)) if calls else set()
     return {"cves": cves, "numbers": nums, "kev": kev, "docs": docs}
 
 
@@ -97,96 +103,115 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
 
 
-def check(answer: str, calls: list[dict], question: str = "") -> dict:
-    ev = evidence(calls)
-    problems: list[str] = []
-    q_cves = {c.upper() for c in CVE_RE.findall(question)}
-
-    named = {c.upper() for c in CVE_RE.findall(answer)}
+def _unknown_cves(named: set[str], ev: dict, q_cves: set[str], calls: list[dict]) -> list[str]:
     unknown = sorted(named - ev["cves"] - (q_cves if calls else set()))
-    if unknown:
-        problems.append(f"unknown_cve: {', '.join(unknown[:5])} did not come from any tool result")
+    return [f"unknown_cve: {', '.join(unknown[:5])} did not come from any tool result"] if unknown else []
 
-    if calls:
-        bad = []
-        body = DOC_CITE_RE.sub("", answer)
-        body = CVE_RE.sub("", body)
-        body = re.sub(r"\b(19|20)\d{2}-\d{2}-\d{2}\b", "", body)
-        for m in PCT_RE.finditer(body):
-            x = float(m.group(1))
-            if x in (10.0, 100.0):                # "top 10%" is the review budget itself
-                continue
-            if not _number_supported(x, ev["numbers"], pct=True):
-                bad.append(m.group(0))
-        for m in PROB_RE.finditer(body):
-            if not _number_supported(float(m.group(1)), ev["numbers"], pct=False):
-                bad.append(m.group(1))
-        if bad:
-            problems.append(f"unsupported_number: {', '.join(sorted(set(bad))[:6])} not found in tool results")
 
-    only = named & set(ev["kev"])
+def _unsupported_figures(body: str, nums: set[float]) -> list[str]:
+    bad = [m.group(0) for m in PCT_RE.finditer(body)
+           # "top 10%" is the review budget itself
+           if float(m.group(1)) not in (10.0, 100.0) and not _number_supported(float(m.group(1)), nums, pct=True)]
+    return bad + [m.group(1) for m in PROB_RE.finditer(body)
+                  if not _number_supported(float(m.group(1)), nums, pct=False)]
+
+
+def _unsupported_numbers(answer: str, ev: dict, calls: list[dict]) -> list[str]:
+    if not calls:
+        return []
+    body = CVE_RE.sub("", DOC_CITE_RE.sub("", answer))
+    body = re.sub(r"\b(19|20)\d{2}-\d{2}-\d{2}\b", "", body)
+    bad = _unsupported_figures(body, ev["numbers"])
+    return [f"unsupported_number: {', '.join(sorted(set(bad))[:6])} not found in tool results"] if bad else []
+
+
+def _kev_claim(s: str, cid: str, in_kev: bool) -> str | None:
+    """The contradiction in sentence `s` about `cid`, if any."""
+    if KEV_HEDGE.search(s):
+        return None
+    says_no = bool(KEV_NO.search(s))
+    if KEV_YES.search(s) and not says_no and not in_kev:
+        return f"kev_contradiction: says {cid} is in KEV/exploited, but get_cve shows it is not"
+    if says_no and in_kev and re.search(r"\bKEV\b", s):
+        return f"kev_contradiction: says {cid} is not in KEV, but get_cve shows it is"
+    return None
+
+
+def _kev_problems(answer: str, named: set[str], kev: dict[str, bool]) -> list[str]:
+    only = named & set(kev)
+    problems = []
     for s in _sentences(answer):
-        ids = {c.upper() for c in CVE_RE.findall(s)}
+        ids = _upper_ids(s)
         if not ids and len(only) == 1:            # "It was added to KEV" about the one CVE discussed
             ids = set(only)
-        for cid in ids & set(ev["kev"]):
-            if KEV_HEDGE.search(s):
-                continue
-            says_no = bool(KEV_NO.search(s))
-            says_yes = bool(KEV_YES.search(s)) and not says_no
-            if says_yes and not ev["kev"][cid]:
-                problems.append(f"kev_contradiction: says {cid} is in KEV/exploited, but get_cve shows it is not")
-            if says_no and ev["kev"][cid] and re.search(r"\bKEV\b", s):
-                problems.append(f"kev_contradiction: says {cid} is not in KEV, but get_cve shows it is")
+        claims = (_kev_claim(s, cid, kev[cid]) for cid in ids & set(kev))
+        problems += [c for c in claims if c]
+    return problems
 
+
+def _citation_problems(answer: str, ev: dict, calls: list[dict], named: set[str]) -> list[str]:
     cited = set(DOC_CITE_RE.findall(answer))
     bad_c = {c for c in cited if _resolve(c, ev["docs"]) is None}
-    if bad_c:
-        problems.append(f"bad_citation: {', '.join(sorted(bad_c)[:4])} were not returned by search_docs")
-    if ev["docs"] and not cited and any(c["name"] == "search_docs" for c in calls) \
-            and len(answer) > 400 and not named:
+    problems = [f"bad_citation: {', '.join(sorted(bad_c)[:4])} were not returned by search_docs"] if bad_c else []
+    used_docs = ev["docs"] and any(c["name"] == "search_docs" for c in calls)
+    if used_docs and not cited and len(answer) > 400 and not named:
         problems.append("uncited_passages: used search_docs but cited no passage")
+    return problems
 
+
+def check(answer: str, calls: list[dict], question: str = "") -> dict:
+    ev = evidence(calls)
+    named = _upper_ids(answer)
+    problems = (_unknown_cves(named, ev, _upper_ids(question), calls)
+                + _unsupported_numbers(answer, ev, calls)
+                + _kev_problems(answer, named, ev["kev"])
+                + _citation_problems(answer, ev, calls, named))
     if not calls and (named or PCT_RE.search(answer)):
         problems.append("no_lookup: gives specific CVE ids or figures without calling any tool")
-
     return {"ok": not problems, "problems": problems}
+
+
+def _doc_urls(calls: list[dict], base: str) -> dict[str, str]:
+    """Passage id -> link, and passage id + '#title' -> its title."""
+    urls = {}
+    for c in calls:
+        if c["name"] != "search_docs" or not isinstance(c.get("output"), dict):
+            continue
+        for p in c["output"].get("passages", []):
+            url = p.get("url") or f"{base}/rag/chunk/{quote(p['id'], safe=':')}"
+            urls[p["id"]] = base + url if url.startswith("/") else url
+            urls.setdefault(p["id"] + "#title", p.get("title") or p["id"])
+    return urls
+
+
+# Markdown links, URLs and code spans: CVE ids inside these are left alone.
+_KEEP = re.compile(r"\[[^\]]*\]\([^)]*\)|https?://\S+|`[^`]*`")
+
+
+def _link_cves(text: str, base: str) -> str:
+    def cves(s: str) -> str:
+        s = re.sub(r"\[(CVE-\d{4}-\d{4,7})\]", r"\1", s, flags=re.I)
+        return CVE_RE.sub(lambda m: f"[{m.group(0).upper()}]({base}/cve/{m.group(0).upper()})", s)
+    pieces, last = [], 0
+    for m in _KEEP.finditer(text):
+        pieces += [cves(text[last:m.start()]), m.group(0)]
+        last = m.end()
+    return "".join(pieces + [cves(text[last:])])
 
 
 def linkify(answer: str, calls: list[dict], base: str = "") -> str:
     """Turn citations into links: [doc:<id>] -> the source URL (or the chunk page),
     and bare or bracketed CVE ids -> the CVE page. `base` makes local links absolute (the
     ChatKit panel renders in an iframe on another origin)."""
-    urls = {}
-    for c in calls:
-        if c["name"] == "search_docs" and isinstance(c.get("output"), dict):
-            for p in c["output"].get("passages", []):
-                urls[p["id"]] = p.get("url") or f"{base}/rag/chunk/{quote(p['id'], safe=':')}"
-                if urls[p["id"]].startswith("/"):
-                    urls[p["id"]] = base + urls[p["id"]]
-                urls.setdefault(p["id"] + "#title", p.get("title") or p["id"])
+    urls = _doc_urls(calls, base)
     n = {}
 
     def doc(m):
         cid = _resolve(m.group(1), urls) or m.group(1)
-        if cid not in n:
-            n[cid] = len(n) + 1
+        n.setdefault(cid, len(n) + 1)
         return f"[[{n[cid]}]]({urls.get(cid, base + '/rag/chunk/' + quote(cid, safe=':'))})"
 
-    out = DOC_CITE_RE.sub(doc, answer)
-    # link CVE ids only outside existing markdown links, URLs and code spans
-    keep = re.compile(r"\[[^\]]*\]\([^)]*\)|https?://\S+|`[^`]*`")
-    pieces, last = [], 0
-    for m in keep.finditer(out):
-        pieces += [(out[last:m.start()], True), (m.group(0), False)]
-        last = m.end()
-    pieces.append((out[last:], True))
-
-    def cves(s: str) -> str:
-        s = re.sub(r"\[(CVE-\d{4}-\d{4,7})\]", r"\1", s, flags=re.I)
-        return CVE_RE.sub(lambda m: f"[{m.group(0).upper()}]({base}/cve/{m.group(0).upper()})", s)
-
-    out = "".join(cves(p) if plain else p for p, plain in pieces)
+    out = _link_cves(DOC_CITE_RE.sub(doc, answer), base)
     if n:
         out += "\n\nSources: " + "; ".join(f"[{i}] {urls.get(k + '#title', k)}" for k, i in n.items())
     return out

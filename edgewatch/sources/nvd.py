@@ -113,19 +113,11 @@ def _pick_cvss(metrics: dict) -> tuple[str | None, float | None, str | None, str
 
 
 def _cpe_pairs(configurations: list[dict]) -> list[list[str]]:
-    seen, pairs = set(), []
-    for conf in configurations or []:
-        for node in conf.get("nodes", []):
-            for m in node.get("cpeMatch", []):
-                if not m.get("vulnerable"):
-                    continue
-                parts = m.get("criteria", "").split(":")
-                if len(parts) > 4:
-                    pair = (parts[3], parts[4])
-                    if pair not in seen:
-                        seen.add(pair)
-                        pairs.append(list(pair))
-    return pairs
+    matches = (m for conf in configurations or [] for node in conf.get("nodes", [])
+               for m in node.get("cpeMatch", []) if m.get("vulnerable"))
+    parts = (m.get("criteria", "").split(":") for m in matches)
+    pairs = [(p[3], p[4]) for p in parts if len(p) > 4]
+    return [list(pair) for pair in dict.fromkeys(pairs)]   # first occurrence order, no repeats
 
 
 def parse_cve(cve: dict) -> dict:
@@ -159,6 +151,70 @@ _VECTOR = re.compile(r"(CVSS:[34]\.\d/\S+|AV:[A-Z]/\S+)")
 _CWE = re.compile(r"(CWE-\d+|NVD-CWE-[A-Za-z]+)")
 
 
+_SETS = ("Added", "Changed")
+
+
+class _Replay:
+    """The record's fields as change events are applied one detail at a time."""
+
+    def __init__(self):
+        self.description: str | None = None
+        self.refs: list[str] = []
+        self.cvss: dict[str, str] = {}
+        self.cwes: set[str] = set()
+
+    def apply(self, d: dict) -> None:
+        typ = d.get("type", "")
+        handler = self._HANDLERS.get("CVSS" if typ.startswith("CVSS V") else typ)
+        if handler:
+            handler(self, d.get("action"), typ, d.get("newValue") or "", d.get("oldValue") or "")
+
+    def _description(self, action, _typ, new, _old) -> None:
+        if action in _SETS:
+            self.description = new
+
+    def _reference(self, action, _typ, new, old) -> None:
+        if action == "Added" and new and new.split()[0] not in self.refs:
+            self.refs.append(new.split()[0])
+        elif action == "Removed" and old:
+            self.refs = [r for r in self.refs if r != old.split()[0]]
+
+    def _cvss(self, action, typ, new, _old) -> None:
+        ver = typ.rsplit("V", 1)[1].strip()  # "CVSS V3.1" -> "3.1"
+        m = _VECTOR.search(new)
+        if action in _SETS and m:
+            self.cvss[ver] = m.group(1)
+        elif action == "Removed":
+            self.cvss.pop(ver, None)
+
+    def _cwe(self, action, _typ, new, old) -> None:
+        m, o = _CWE.search(new), _CWE.search(old)
+        if action in _SETS and m:
+            if action == "Changed" and o:
+                self.cwes.discard(o.group(1))
+            self.cwes.add(m.group(1))
+        elif action == "Removed" and o:
+            self.cwes.discard(o.group(1))
+
+    _HANDLERS = {"Description": _description, "Reference": _reference, "CVSS": _cvss, "CWE": _cwe}
+
+    def result(self, used: int) -> dict:
+        version = next((v for v in ("3.1", "3.0", "4.0", "2") if v in self.cvss), None)
+        return {
+            "description": self.description,
+            "reference_urls": self.refs,
+            "cvss_version": version,
+            "cvss_vector": self.cvss.get(version) if version else None,
+            "cwe_ids": sorted(self.cwes),
+            "n_changes_used": used,
+        }
+
+
+def _created_by(ch: dict, cutoff: datetime) -> bool:
+    created = ch.get("created")
+    return bool(created) and datetime.fromisoformat(_iso(created)) <= cutoff
+
+
 def snapshot_from_history(changes: list[dict], as_of: datetime) -> dict | None:
     """Replay change events created on or before `as_of`.
 
@@ -166,50 +222,10 @@ def snapshot_from_history(changes: list[dict], as_of: datetime) -> dict | None:
     at that moment, or None when no event predates `as_of` (caller falls back).
     """
     cutoff = as_of.astimezone(timezone.utc)
-    description = None
-    refs: list[str] = []
-    cvss: dict[str, str] = {}
-    cwes: set[str] = set()
-    used = 0
-    for ch in changes:
-        created = ch.get("created")
-        if not created or datetime.fromisoformat(_iso(created)) > cutoff:
-            continue
-        used += 1
-        for d in ch.get("details", []):
-            action, typ = d.get("action"), d.get("type", "")
-            new, old = d.get("newValue") or "", d.get("oldValue") or ""
-            if typ == "Description" and action in ("Added", "Changed"):
-                description = new
-            elif typ == "Reference":
-                if action == "Added" and new:
-                    url = new.split()[0]
-                    if url not in refs:
-                        refs.append(url)
-                elif action == "Removed" and old:
-                    url = old.split()[0]
-                    refs = [r for r in refs if r != url]
-            elif typ.startswith("CVSS V"):
-                ver = typ.rsplit("V", 1)[1].strip()  # "CVSS V3.1" -> "3.1"
-                if action in ("Added", "Changed") and (m := _VECTOR.search(new)):
-                    cvss[ver] = m.group(1)
-                elif action == "Removed":
-                    cvss.pop(ver, None)
-            elif typ == "CWE":
-                if action in ("Added", "Changed") and (m := _CWE.search(new)):
-                    if action == "Changed" and (o := _CWE.search(old)):
-                        cwes.discard(o.group(1))
-                    cwes.add(m.group(1))
-                elif action == "Removed" and (o := _CWE.search(old)):
-                    cwes.discard(o.group(1))
-    if used == 0:
+    used = [ch for ch in changes if _created_by(ch, cutoff)]
+    if not used:
         return None
-    version = next((v for v in ("3.1", "3.0", "4.0", "2") if v in cvss), None)
-    return {
-        "description": description,
-        "reference_urls": refs,
-        "cvss_version": version,
-        "cvss_vector": cvss.get(version) if version else None,
-        "cwe_ids": sorted(cwes),
-        "n_changes_used": used,
-    }
+    replay = _Replay()
+    for d in (d for ch in used for d in ch.get("details", [])):
+        replay.apply(d)
+    return replay.result(len(used))

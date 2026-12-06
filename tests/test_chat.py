@@ -8,6 +8,7 @@ import pytest
 pytest.importorskip("agents")
 pytest.importorskip("chatkit")
 
+from helpers import expect  # noqa: E402
 from test_production import TODAY, prod  # noqa: F401,E402  (fixture)
 
 
@@ -32,19 +33,26 @@ def chat(prod):  # noqa: F811
 
 # ------------------------------------------------------------------ tools
 
-def test_get_cve_and_search(chat):
+def test_get_cve(chat):
     t = chat["tools"]
     c = t.get_cve("cve-2026-9000")
-    assert c["found"] and c["vendor"] == "Acme" and c["split"] == "live"
-    assert c["hindsight"]["in_kev"] and c["hindsight"]["kev_date_added"] == "2026-07-04"
-    assert {"active", "shadow"} <= set(c["scores"]) and 0 < c["scores"]["active"]["top_pct"] <= 100
+    expect(c, found=True, vendor="Acme", split="live")
+    expect(c["hindsight"], in_kev=True, kev_date_added="2026-07-04")
+    assert {"active", "shadow"} <= set(c["scores"])
+    assert 0 < c["scores"]["active"]["top_pct"] <= 100
     assert c["day_one"]["publication_context"]["same_vendor_cves_nearby"] >= 1
     assert not t.get_cve("CVE-1999-0001")["found"]
+    json.dumps(c)                                 # everything serialisable
+
+
+def test_search_cves(chat):
+    t = chat["tools"]
     s = t.search_cves(vendor="acme", in_kev=True, limit=3)
-    assert s["total"] >= 1 and s["returned"] <= 3
+    assert s["total"] >= 1
+    assert s["returned"] <= 3
     f = t.search_cves(flagged_by="active")
-    assert all(r["top_pct"] <= 11 for r in f["rows"])
-    json.dumps([c, s, f])                         # everything serialisable
+    assert [r["cve_id"] for r in f["rows"] if r["top_pct"] > 11] == []     # flagged = top 10%
+    json.dumps([s, f])
 
 
 def test_vendor_scorecard_model_info(chat):
@@ -61,20 +69,31 @@ def test_vendor_scorecard_model_info(chat):
 
 # ------------------------------------------------------------------ retrieval
 
-def test_rag_build_and_search(chat):
+def test_rag_build(chat):
     rag = chat["rag"]
     meta = rag.build()
-    assert meta["chunks"]["cve"] == 60 and meta["chunks"]["kev"] == 1 and meta["chunks"]["doc"] > 10
-    hits = rag.search("Acme Gateway remote code execution mitigations", k=5)
-    assert hits and hits[0]["id"].startswith(("kev:", "cve:"))
-    assert any(h["id"] == "kev:CVE-2026-9000:0" for h in hits)
+    expect(meta["chunks"], cve=60, kev=1)
+    assert meta["chunks"]["doc"] > 10
+    assert rag.build()["embedded_now"] == 0       # unchanged chunks are not re-embedded
+
+
+def test_rag_search(chat):
+    rag = chat["rag"]
+    rag.build()
+    hits = [h["id"] for h in rag.search("Acme Gateway remote code execution mitigations", k=5)]
+    assert hits[0].startswith(("kev:", "cve:"))
+    assert "kev:CVE-2026-9000:0" in hits
     docs = rag.search("rolling evaluation folds", k=3, source_types=["doc"])
-    assert docs and all(h["source_type"] == "doc" for h in docs)
+    assert docs
+    assert {h["source_type"] for h in docs} == {"doc"}
     # first_seen guard: the KEV entry did not exist before its date
-    early = rag.search("Acme Gateway RCE", source_types=["kev"], as_of="2026-07-01")
-    assert not early
-    # unchanged chunks are not re-embedded
-    assert rag.build()["embedded_now"] == 0
+    assert not rag.search("Acme Gateway RCE", source_types=["kev"], as_of="2026-07-01")
+
+
+def test_doc_chunks_cover_responsible_ai_docs():
+    from edgewatch.chat.rag import _doc_chunks
+    keys = {c["source_key"].split("#")[0] for c in _doc_chunks()}
+    assert {"docs/MODEL_CARD.md", "docs/DATASHEET.md", "docs/RESPONSIBLE_AI.md"} <= keys
 
 
 def test_split_text():
@@ -181,14 +200,9 @@ def test_tool_errors_reach_the_model(chat):
 
 # ------------------------------------------------------------------ ChatKit server
 
-def test_chatkit_server_roundtrip(chat):
+def _chatkit_events(s, req: dict) -> list[dict]:
+    """Send one ChatKit request to the server and decode its event stream."""
     from chatkit.server import StreamingResult
-    from edgewatch.chat import server as srv
-    importlib.reload(srv)
-    m = _fake_model([("tool", "get_cve", {"cve_id": "CVE-2026-9000"}), ("text", "CVE-2026-9000 is an Acme flaw.")])
-    s = srv.EdgeWatchChat(model=m)
-    req = {"type": "threads.create", "params": {"input": {"content": [{"type": "input_text", "text": "About CVE-2026-9000?"}],
-                                                          "attachments": [], "inference_options": {}}}}
 
     async def go():
         res = await s.process(json.dumps(req).encode(), {"base": "http://t"})
@@ -196,46 +210,74 @@ def test_chatkit_server_roundtrip(chat):
         return [chunk async for chunk in res]
 
     body = b"".join(asyncio.run(go())).decode()
-    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
-    types = [e["type"] for e in events]
-    assert "thread.created" in types and "progress_update" in types
-    done = [e for e in events if e["type"] == "thread.item.done" and e["item"]["type"] == "assistant_message"]
-    assert done and "http://t/cve/CVE-2026-9000" in done[0]["item"]["content"][0]["text"]
+    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+
+
+def _answers(events: list[dict]) -> list[str]:
+    """Text of each finished assistant message."""
+    done = [e["item"] for e in events if e["type"] == "thread.item.done"]
+    return [i["content"][0]["text"] for i in done if i["type"] == "assistant_message"]
+
+
+def test_chatkit_server_roundtrip(chat):
+    from edgewatch.chat import server as srv
+    importlib.reload(srv)
+    m = _fake_model([("tool", "get_cve", {"cve_id": "CVE-2026-9000"}), ("text", "CVE-2026-9000 is an Acme flaw.")])
+    req = {"type": "threads.create", "params": {"input": {"content": [{"type": "input_text", "text": "About CVE-2026-9000?"}],
+                                                          "attachments": [], "inference_options": {}}}}
+    events = _chatkit_events(srv.EdgeWatchChat(model=m), req)
+    assert {"thread.created", "progress_update"} <= {e["type"] for e in events}
+    assert "http://t/cve/CVE-2026-9000" in _answers(events)[0]
     with chat["db"].connect() as conn:
         n_items = conn.execute("SELECT COUNT(*) FROM chatkit_items").fetchone()[0]
         thread = json.loads(conn.execute("SELECT data FROM chatkit_threads").fetchone()[0])
-    assert n_items == 2 and thread["title"].startswith("About CVE")
+    assert n_items == 2
+    assert thread["title"].startswith("About CVE")
 
 
 # ------------------------------------------------------------------ advisories and evaluation scoring
 
-def test_advisory_candidates_and_fetch(chat):
+def test_advisory_candidates(chat):
     from edgewatch.sources import advisories as adv
-    assert adv.vendor_for("https://www.fortiguard.com/psirt/x") == "Fortinet"
-    assert adv.vendor_for("https://www.cisa.gov/x") is None and adv.vendor_for("https://github.com/a") is None
+    assert [adv.vendor_for(u) for u in ("https://www.fortiguard.com/psirt/x", "https://www.cisa.gov/x",
+                                        "https://github.com/a")] == ["Fortinet", None, None]
     with chat["db"].connect() as conn:
         c = adv.candidate_urls(conn)
-    assert [x["url"] for x in c] == ["https://www.fortiguard.com/psirt/FG-IR-26-001"] and c[0]["live"]
+    assert [x["url"] for x in c] == ["https://www.fortiguard.com/psirt/FG-IR-26-001"]
+    assert c[0]["live"]
 
-    class Resp:
-        def __init__(self, code, text, ct="text/html"):
-            self.status_code, self.text, self.headers = code, text, {"content-type": ct}
 
-    class Sess:
-        headers = {}
+class _Resp:
+    def __init__(self, code, text, ct="text/html"):
+        self.status_code, self.text, self.headers = code, text, {"content-type": ct}
 
-        def get(self, url, timeout=0):
-            if url.endswith("robots.txt"):
-                return Resp(200, "User-agent: *\nAllow: /")
-            body = "<p>" + "Fortinet FortiOS heap overflow. Upgrade to 7.4.5 or later. " * 20 + "</p>"
-            return Resp(200, f"<html><head><title>FG-IR-26-001</title></head><body><article>{body}</article></body></html>")
 
-    out = adv.fetch_advisories(fetcher=adv.Fetcher(delay=0, browser=False, session=Sess()))
+class _AdvisorySite:
+    """A vendor site that allows crawling and serves one advisory page."""
+    headers = {}
+
+    def get(self, url, timeout=0):
+        if url.endswith("robots.txt"):
+            return _Resp(200, "User-agent: *\nAllow: /")
+        body = "<p>" + "Fortinet FortiOS heap overflow. Upgrade to 7.4.5 or later. " * 20 + "</p>"
+        return _Resp(200, f"<html><head><title>FG-IR-26-001</title></head><body><article>{body}</article></body></html>")
+
+
+@pytest.mark.parametrize("raw,want", [(["DrayTek", "Security"], "DrayTek Security"), ("  Title ", "Title"),
+                                      (None, None), ([], None), ("", None)])
+def test_advisory_title_is_text(raw, want):
+    from edgewatch.sources.advisories import _title_text
+    assert _title_text(raw) == want
+
+
+def test_advisory_fetch_feeds_the_index(chat):
+    from edgewatch.sources import advisories as adv
+    out = adv.fetch_advisories(fetcher=adv.Fetcher(delay=0, browser=False, session=_AdvisorySite()))
     assert out["by_status"] == {"ok": 1}
     rag = chat["rag"]
     rag.build()
     hits = rag.search("FortiOS heap overflow upgrade", source_types=["advisory"])
-    assert hits and hits[0]["cve_ids"] == ["CVE-2026-9000"]
+    assert hits[0]["cve_ids"] == ["CVE-2026-9000"]
 
 
 def test_eval_scoring(chat):

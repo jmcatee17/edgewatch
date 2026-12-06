@@ -114,6 +114,25 @@ def vs_reference(conn, run_id: int, ref_run_id: int, split: str) -> dict | None:
     return _paired_cache[key]
 
 
+def _vs_epss(conn, r, epss: int | None, split: str, has_split: bool) -> dict | None:
+    if not (epss and r["model"] != "epss" and has_split):
+        return None
+    try:
+        return vs_reference(conn, r["run_id"], epss, split)
+    except Exception:   # never let the comparison break the leaderboard
+        log.exception("paired comparison failed for run %s", r["run_id"])
+        return None
+
+
+def _board_row(conn, r, epss: int | None, split: str) -> dict:
+    m = json.loads(r["metrics"] or "{}")
+    return {"run_id": r["run_id"], "model": r["model"], "family": r["family"],
+            "created_at": r["created_at"], "final": bool(r["final"]),
+            "params": json.loads(r["params"] or "{}"), "data": json.loads(r["data"] or "{}"),
+            "metrics": m.get(split), "top_features": m.get("top_features"),
+            "vs_epss": _vs_epss(conn, r, epss, split, bool(m.get(split)))}
+
+
 def leaderboard(conn: sqlite3.Connection, split: str = "val") -> list[dict]:
     """Latest run of each model, ranked by the main metric."""
     rows = conn.execute(
@@ -122,19 +141,6 @@ def leaderboard(conn: sqlite3.Connection, split: str = "val") -> list[dict]:
                  WHERE label_days = ? GROUP BY model) latest ON latest.run_id = r.run_id""",
         (settings.primary_window,)).fetchall()
     epss = next((r["run_id"] for r in rows if r["model"] == "epss"), None)
-    out = []
-    for r in rows:
-        m = json.loads(r["metrics"] or "{}")
-        vs = None
-        if epss and r["model"] != "epss" and m.get(split):
-            try:
-                vs = vs_reference(conn, r["run_id"], epss, split)
-            except Exception:   # never let the comparison break the leaderboard
-                log.exception("paired comparison failed for run %s", r["run_id"])
-        out.append({"run_id": r["run_id"], "model": r["model"], "family": r["family"],
-                    "created_at": r["created_at"], "final": bool(r["final"]),
-                    "params": json.loads(r["params"] or "{}"), "data": json.loads(r["data"] or "{}"),
-                    "metrics": m.get(split), "top_features": m.get("top_features"),
-                    "vs_epss": vs})
+    out = [_board_row(conn, r, epss, split) for r in rows]
     key = lambda x: -((x["metrics"] or {}).get("recall_at_10pct") or -1)  # noqa: E731
     return sorted(out, key=key)

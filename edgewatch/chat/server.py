@@ -111,6 +111,30 @@ def _text(item) -> str:
     return "".join(getattr(c, "text", "") or "" for c in (item.content or []))
 
 
+def _tool_label(name: str, args: dict | None) -> tuple[str, str]:
+    icon, label = TOOL_LABELS.get(name, ("dot", name))
+    try:
+        return icon, label.format(**{k: v for k, v in (args or {}).items() if v is not None})
+    except (KeyError, IndexError):
+        return icon, label.split(" {")[0]
+
+
+def _progress_reporter(q: asyncio.Queue):
+    """on_tool callback: queue a progress line (tools may run on another thread)."""
+    loop = asyncio.get_running_loop()
+    return lambda name, args: loop.call_soon_threadsafe(q.put_nowait, _tool_label(name, args))
+
+
+async def _progress(task: asyncio.Task, q: asyncio.Queue):
+    """Progress events while the turn runs."""
+    while not task.done():
+        try:
+            icon, label = await asyncio.wait_for(q.get(), timeout=0.25)
+            yield ProgressUpdateEvent(icon=icon, text=label)
+        except asyncio.TimeoutError:
+            pass
+
+
 class EdgeWatchChat(ChatKitServer[dict]):
     def __init__(self, store: Store | None = None, model=None):
         super().__init__(store or SQLiteStore())
@@ -138,26 +162,12 @@ class EdgeWatchChat(ChatKitServer[dict]):
             thread.title = question[:60]
         history = await self._history(thread, input_user_message.id)
 
-        loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
-
-        def on_tool(name, args):
-            icon, label = TOOL_LABELS.get(name, ("dot", name))
-            try:
-                label = label.format(**{k: v for k, v in (args or {}).items() if v is not None})
-            except (KeyError, IndexError):
-                label = label.split(" {")[0]
-            loop.call_soon_threadsafe(q.put_nowait, (icon, label))
-
         task = asyncio.create_task(agent.aask(question, history=history, thread_id=thread.id, model=self.model,
-                                              rewrite_model=self.model, on_tool=on_tool,
+                                              rewrite_model=self.model, on_tool=_progress_reporter(q),
                                               link_base=(context or {}).get("base", "")))
-        while not task.done():
-            try:
-                icon, label = await asyncio.wait_for(q.get(), timeout=0.25)
-                yield ProgressUpdateEvent(icon=icon, text=label)
-            except asyncio.TimeoutError:
-                pass
+        async for event in _progress(task, q):
+            yield event
         try:
             res = task.result()
             text = res["shown"]

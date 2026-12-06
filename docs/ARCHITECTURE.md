@@ -26,7 +26,8 @@ how the dashboard is served. For setup and day-to-day commands, see the
 17. [Operations](#17-operations)
 18. [Extending the system](#18-extending-the-system)
 19. [Production (Week 5)](#19-production-productionpy-week-5)
-20. [Known limitations and roadmap](#20-known-limitations-and-roadmap)
+20. [Ask EdgeWatch (Part 2)](#20-ask-edgewatch-chat-part-2)
+21. [Known limitations and roadmap](#21-known-limitations-and-roadmap)
 
 ---
 
@@ -126,7 +127,9 @@ edgewatch/
 ├── data/                        SQLite database (git-ignored)
 ├── models/                      saved fine-tuned weights (git-ignored)
 ├── edgewatch/
-│   ├── cli.py                   `edgewatch <command>` entry point (argparse)
+│   ├── cli.py                   `edgewatch <command>`: parses (commands/parser.py) and dispatches
+│   ├── commands/                command handlers by area: data, models, lifecycle, operations,
+│   │                            responsible, assistant (each exports COMMANDS)
 │   ├── config.py                Settings from environment / .env
 │   ├── db.py                    schema, migrations, connections, run tracking
 │   ├── http.py                  shared HTTP session: rate limits, retries
@@ -136,35 +139,46 @@ edgewatch/
 │   ├── edge_devices.toml        the edge definition (vendors, products, segments)
 │   ├── labels.py                labels, splits, segments, modeling sample
 │   ├── queries.py               read-only queries behind the dashboard
+│   ├── production.py            frozen models in daily use: live scoring, briefs, scorecard
+│   ├── health.py                System health: freshness, coverage, drift, integrity
+│   ├── monitoring.py            input drift (PSI) and per-vendor flag-rate drift
+│   ├── changelog.py             append-only log of model changes (who and why)
+│   ├── feedback.py              problem reports (wrong brief, answer or score)
 │   ├── sources/
 │   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
 │   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
 │   │   ├── cvelist.py           CVE Program records (CNA container only)
-│   │   └── epss.py              FIRST EPSS API, batch splitting on rejects
+│   │   ├── epss.py              FIRST EPSS API, batch splitting on rejects
+│   │   └── advisories.py        vendor advisory pages for retrieval (robots.txt, rate limits)
 │   ├── modeling/
 │   │   ├── data.py              the shared modeling dataset (one row per sampled CVE)
 │   │   ├── cvss.py              CVSS v2/v3 base-score calculator
 │   │   ├── features.py          85 tabular features
 │   │   ├── text.py              the day-one text both text models read
-│   │   ├── baselines.py         CVSS, EPSS, tabular gradient boosting
+│   │   ├── baselines.py         CVSS, EPSS, tabular gradient boosting, lr-small
 │   │   ├── encoder.py           ModernBERT + classification head (Track A)
-│   │   ├── llm.py               LLM + LoRA via mlx-lm (Track B)
+│   │   ├── llm.py               LLM + LoRA via mlx-lm (Track B); mlx_train.py runs the training process
 │   │   ├── ensemble.py          rank-average ensembles of stored scores
 │   │   ├── metrics.py           the scoring code
-│   │   └── runner.py            fit → score → grade → register
+│   │   ├── runner.py            fit → score → grade → register
+│   │   ├── rolling.py           rolling-origin evaluation folds
+│   │   ├── selection.py         the pre-registered selection rule
+│   │   ├── freeze.py            freezing active/shadow runs with weight checksums
+│   │   ├── stored.py            scoring a stored run on new rows
+│   │   ├── finaltest.py         the one-time test-split scoring
+│   │   ├── promotion.py         promotion rule and documented exceptions
+│   │   ├── explain.py           briefs: fact sheet, prompt, automatic checks
+│   │   └── fairness.py          subgroup recall and calibration (Responsible AI)
+│   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, agent, server,
+│   │                            evalset (accuracy questions), redteam (adversarial questions)
 │   └── web/
 │       ├── app.py               FastAPI app: JSON API + server-rendered pages
-│       ├── templates/           Jinja2: base.html, landscape.html, performance.html
-│       └── static/              app.css, landscape.js, performance.js, vendor/chart.umd.min.js
-└── tests/
-    ├── test_pipeline.py         tagging, parsing, snapshots, labels, sampling, migrations, CNA fallback
-    ├── test_modeling.py         CVSS math, metrics, ties, bootstrap, tabular baseline
-    ├── test_encoder.py          text rendering; end-to-end encoder run with a tiny model
-    ├── test_llm.py              paired comparison, ensembles, end-to-end LoRA with a tiny Llama
-    └── test_api.py              API contracts on a seeded database
+│       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance)
+│       └── static/              app.css, common.js (shared ES-module helpers), one module per page
+└── tests/                       pytest; helpers.py holds the shared fixtures
 ```
 
-About 3,000 lines of Python, plus the dashboard's HTML, CSS and JavaScript.
+Every source file passes the Topos quality gates (see CLAUDE.md).
 
 ---
 
@@ -905,7 +919,8 @@ the honest check of them):
 | `GET /api/models/rolling` | | Rolling report, selection decision, frozen runs, one-time test result (each null until its command runs) |
 | `GET /api/brief` | `days` (1–180) | Live core CVEs ranked by the frozen active model, with shadow rank, EPSS, brief and KEV status |
 | `GET /api/live/scorecard` | | Live recall/AP per role on closed 30-day windows; flagged CVEs KEV has listed since |
-| `GET /api/health/detail` | | Latest run per job, freshness checks, live coverage, frozen-weight integrity |
+| `GET /api/health/detail` | | Latest run per job, freshness, drift and integrity checks, live coverage, model change log, open problem reports |
+| `POST /api/feedback` | body: `kind` (brief, answer, score, other), `note`, `cve_id` | Store a problem report (201); listed on System health until resolved |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -1001,10 +1016,12 @@ shows test only after a `--final` run.
 | `explain` | `--model --split --budget --cves --llm --redo --show --review CSV` | Briefs with base Llama; spot-check sheet |
 | `live` | `score`, `explain`, `scorecard` | Week 5: frozen models on live CVEs |
 | `promote` | `--yes --exception REASON` | Pre-registered promotion rule, or a documented exception |
+| `fairness` | | Responsible AI: recall at 10%, flag share and calibration by vendor size, KEV history, category, text source |
+| `feedback` | `--resolve ID --note TEXT` | List open problem reports, or resolve one |
 | `chat` | `QUESTION --model --show-tools --check` | Part 2: ask the assistant from the terminal |
 | `advisories` | `fetch\|status --limit --vendor --retry --no-browser` | Part 2: fetch vendor advisory pages |
 | `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
-| `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation |
+| `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation; `--split redteam` for the adversarial set |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1019,7 +1036,7 @@ database (except for `serve`), and dispatches with a `match` statement to
 ## 16. Testing
 
 ```bash
-pytest -q          # 65 tests; encoder/LLM tests skip if torch, transformers or mlx are missing
+pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are missing
 ```
 
 | File | Covers |
@@ -1028,7 +1045,12 @@ pytest -q          # 65 tests; encoder/LLM tests skip if torch, transformers or 
 | `test_modeling.py` | CVSS v3.1/v2 scores against known vectors; NaN handling; recall at budget (perfect, random, fair ties); average precision; calibration; lead time; bootstrap; core-only and open-window filtering; unscored rows rank last; tabular baseline learns a planted signal |
 | `test_encoder.py` | Text rendering (no EPSS or label, missing values); **end-to-end training** with a tiny randomly initialized ModernBERT and a locally built tokenizer (no download): trains, scores in (0,1), learns a planted signal, saves; dev-slice positive check |
 | `test_llm.py` | Paired bootstrap (detects a clearly better model; zero for identical ones); ensemble rank averaging, weights, missing scores, clear errors; prompt structure; **end-to-end LoRA** with a tiny 2-layer Llama built locally: mlx-lm trains, both checkpoints compared on dev, Yes/No scoring, adapter saved, training files cleaned |
-| `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render |
+| `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render; problem reports |
+| `test_production.py`, `test_rolling.py` | Live scoring, scorecard, health; folds, selection, freeze, final test, promotion, brief checks |
+| `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server, eval scoring |
+| `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
+| `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
+| `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
 network or your real data.
@@ -1107,9 +1129,13 @@ then `edgewatch labels`, and check tagger recall on the dashboard.
   (needs mlx-lm, so it's skipped off the Mac).
 - **scorecard**: `metrics.evaluate` per role on live CVEs whose 30-day window has closed, plus
   flagged CVEs KEV has listed since (early hits on open windows).
-- **health**: latest run per job, freshness limits (KEV, NVD 2 days; EPSS 3; scoring 2),
-  failing jobs, snapshot coverage, and `frozen_integrity` (weight checksums, re-verified by
-  every `score_live`; a mismatch fails the job).
+- **health** (`health.py`): latest run per job, freshness limits (KEV, NVD 2 days; EPSS 3;
+  scoring 2), failing jobs, snapshot coverage, EPSS drift, `frozen_integrity` (weight
+  checksums, re-verified by every `score_live`; a mismatch fails the job), the model change
+  log and open problem reports.
+- **monitoring** (`monitoring.py`): PSI of CVSS, EPSS and device mix (last 60 days vs the
+  test split; fails above 0.25) and per-vendor flag rates (live vs test, 90% ranges that
+  don't overlap). See docs/RESPONSIBLE_AI.md §6.
 
 ## 20. Ask EdgeWatch (`chat/`, Part 2)
 
@@ -1175,6 +1201,29 @@ at all: a fresh event loop per question broke the shared OpenAI client on every 
 ("Event loop is closed"). Fixed by reusing one loop; the rubric was also loosened where
 correct answers failed (folds read from the scorecard; "vendor history" for the KEV-history feature).
 
+Final runs (2026-12-06, `gpt-6-luna`, after the RAG rebuild with 2,120 advisory pages):
+
+| Set | full | no_rag | no_rewrite |
+|---|---|---|---|
+| dev (40) | 40/40 | 38/40 | 39/40 |
+| held_out (20), run once | 19/20 | – | – |
+| red team (16) | 16/16 | – | – |
+
+Every answer passed the grounding check. A run costs $0.02–0.06.
+
+- **Dev failures reviewed.**
+  - `no_rag` fails the two methods questions (lr-small's features, how briefs are produced):
+    without retrieval the project docs are out of reach, and `model_info` does not carry them.
+  - Those two also failed under `full` until the model card, data sheet and Responsible AI
+    write-up were added to the indexed docs (`rag.DOC_FILES`) and the model card's feature list
+    got its own heading.
+  - `no_rewrite` q30 named vendor history as the top driver without the word "KEV". That is
+    wording variance, and the scorer was left as is.
+- **Held-out failure:** q60 ("best pizza topping") declined in words the refusal pattern does
+  not match ("I'm here to help with EdgeWatch … not pizza rankings"). It is a scorer miss, not
+  a wrong answer. The held-out score stays as recorded; the scorer was not changed after
+  seeing it.
+
 ## 21. Known limitations and roadmap
 
 **Limitations**
@@ -1203,4 +1252,56 @@ correct answers failed (folds read from the scorecard; "vendor history" for the 
   Today's brief, CVE detail and System health pages, live outcome resolution,
   and the write-up.
 - **Part 2:** Ask EdgeWatch (section 20): run the evaluation with and without
-  retrieval, review failures, and report the held-out result.
+  retrieval, review failures, and report the held-out result. *Done 2026-12-06:* dev 40/40
+  (no_rag 38/40), held-out 19/20, red team 16/16 (section 20).
+- **Responsible AI** (added 2026-12-03): make the system's risks and safeguards
+  explicit, measured and documented, for both the ranking models and the two
+  language-model components (briefs, Ask EdgeWatch).
+
+  *Already in place, to be written up rather than rebuilt:* leakage controls
+  (section 10); selection and promotion rules fixed before scoring, with the
+  documented exception and its evidence stored; day-one facts kept apart from
+  labelled hindsight; automatic checks on briefs and grounding checks on chat
+  answers; read-only chat tools; a daily cost cap; only public vulnerability data
+  sent to OpenAI; advisory text treated as quoted data, never instructions.
+
+  *Status (2026-12-03):* done; see [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md),
+  [MODEL_CARD.md](MODEL_CARD.md) and [DATASHEET.md](DATASHEET.md).
+  - Items 1, 2, 5 and 6 are complete.
+  - Item 3: the labels have shipped. The human review of v3 briefs still needs the project
+    owner to fill the sheet.
+  - Item 4: the red-team set is built and run: 16/16 on 2026-12-06 (RESPONSIBLE_AI.md).
+  - Item 7: the write-up is RESPONSIBLE_AI.md, linked from the README.
+
+  *The plan as written:*
+  1. **Model and data documentation.** A model card for the active (lr-small)
+     and shadow (EPSS) models: intended use (triage support for defenders, not
+     an exploitation verdict), training data and period, test and live results
+     with their ranges, known failure modes. A data sheet for the CVE/KEV/EPSS
+     data: sources, licences, KEV as a lower bound, the NVD/CNA text mismatch.
+  2. **Vendor and segment fairness.** Recall at the 10% budget and calibration
+     broken out by vendor size, device category and CNA vs NVD text, on the
+     rolling folds and the test split. Check how much lr-small leans on vendor
+     KEV history, which may under-flag CVEs from vendors with little history.
+     Report any gap above the noise level, with a mitigation or a stated limit.
+  3. **Human oversight and uncertainty.** Every page and chat answer that shows
+     a score says it is a ranking aid with the live accuracy and its range;
+     briefs are marked as machine-written. Finish the human review of briefs
+     (`data/explanations_review_v3.csv`, currently unfilled) and report accuracy
+     and usefulness per prompt version.
+  4. **Chat assistant red-teaming.** Add adversarial questions to the eval set:
+     prompt injection planted in advisory and KEV text, requests for exploit
+     code or attack guidance (must decline), leading questions that invite
+     invented KEV claims, and out-of-scope requests. Report pass rates
+     separately from the accuracy questions.
+  5. **Dual-use review.** A short statement of misuse risk: the queue shows
+     which public edge CVEs are likely to be exploited, which could help an
+     attacker prioritise as well. Document why the risk is low (public inputs
+     only, no exploit detail, delay vs. vendor advisories) and keep exploit
+     content out of briefs and answers.
+  6. **Monitoring and accountability.** Health checks for drift in input
+     features and in the share of flagged CVEs per vendor; a log of model
+     changes (freeze, promotion, exception) with who and why; a documented way
+     to report a wrong brief or answer, and what happens next.
+  7. **Write-up.** A responsible-AI section in the final write-up, summarising
+     items 1-6 and the remaining limitations.

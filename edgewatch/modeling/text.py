@@ -64,16 +64,24 @@ def _severity(score) -> str:
             else "low" if score > 0 else "none")
 
 
+def _cvss_head(version, score) -> str:
+    shown = "" if score is None or score != score else f"{score:.1f}"
+    return " ".join(f"CVSS {version or ''} {shown} {_severity(score)}".split())
+
+
+def _cvss_parts(m: dict) -> list[str]:
+    parts = [_CVSS_WORDS[k][m[k]] for k in ("AV", "AC", "PR", "UI", "S") if m.get(k) in _CVSS_WORDS[k]]
+    if all(k in m for k in ("C", "I", "A")):
+        parts.append("impact confidentiality/integrity/availability "
+                     + "/".join(_IMPACT.get(m[k], m[k]) for k in ("C", "I", "A")))
+    return parts
+
+
 def cvss_text(vector, version, score) -> str:
     m = parse_vector(vector)
     if not m:
         return "CVSS: not provided"
-    head = f"CVSS {version or ''} {'' if score is None or score != score else f'{score:.1f}'} {_severity(score)}".split()
-    parts = [_CVSS_WORDS[k][m[k]] for k in ("AV", "AC", "PR", "UI", "S") if k in m and m[k] in _CVSS_WORDS[k]]
-    if all(k in m for k in ("C", "I", "A")):
-        parts.append("impact confidentiality/integrity/availability "
-                     + "/".join(_IMPACT.get(m[k], m[k]) for k in ("C", "I", "A")))
-    return " ".join(head) + ": " + ", ".join(parts)
+    return _cvss_head(version, score) + ": " + ", ".join(_cvss_parts(m))
 
 
 def _domains(urls, limit: int = 6) -> str:
@@ -95,19 +103,27 @@ def build_text(row, max_desc_chars: int | None = None) -> str:
     get = row.get if hasattr(row, "get") else (lambda k, d=None: getattr(row, k, d))
     vendor = get("edge_vendor") or get("vendor") or "unknown"
     product = get("product") or "unknown"
-    segment = get("segment") or "non_edge"
-    device = CATEGORY.get(get("edge_category") or "", "")
-    device = f"{device} ({SEGMENT[segment]})" if device else SEGMENT.get(segment, segment)
-    cwes = [c for c in (get("cwe_ids") or []) if c.startswith("CWE-")]
-    weakness = "; ".join(f"{c} {CWE_NAMES[c]}" if c in CWE_NAMES else c for c in cwes[:3]) or "not provided"
-    prior, recent = int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)
-    history = (f"{prior} earlier KEV entries, {recent} in the past year" if prior
-               else "no earlier KEV entries")
     return "\n".join([
-        f"Vendor: {vendor} | Product: {product} | Device: {device}",
+        f"Vendor: {vendor} | Product: {product} | Device: {_device(get)}",
         cvss_text(get("cvss_vector"), get("cvss_version"), get("cvss_day1")),
-        f"Weakness: {weakness}",
-        f"Vendor exploitation history: {history}",
+        f"Weakness: {_weakness(get('cwe_ids'))}",
+        f"Vendor exploitation history: {_history(get)}",
         f"References: {_domains(get('reference_urls'))}",
         f"Description: {_trim((get('description') or '').strip(), max_desc_chars)}",
     ])
+
+
+def _device(get) -> str:
+    segment = get("segment") or "non_edge"
+    device = CATEGORY.get(get("edge_category") or "", "")
+    return f"{device} ({SEGMENT[segment]})" if device else SEGMENT.get(segment, segment)
+
+
+def _weakness(cwe_ids) -> str:
+    cwes = [c for c in (cwe_ids or []) if c.startswith("CWE-")]
+    return "; ".join(f"{c} {CWE_NAMES[c]}" if c in CWE_NAMES else c for c in cwes[:3]) or "not provided"
+
+
+def _history(get) -> str:
+    prior, recent = int(get("vendor_prior_kev") or 0), int(get("vendor_prior_kev_365d") or 0)
+    return f"{prior} earlier KEV entries, {recent} in the past year" if prior else "no earlier KEV entries"

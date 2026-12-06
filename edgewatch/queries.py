@@ -75,14 +75,19 @@ def _days(conn, since, edge: int) -> list[int]:
         [edge, settings.kev_launch.isoformat(), *p])]
 
 
+def _count_between(days: list[int], lo: int | None, hi: int | None) -> int:
+    lo = float("-inf") if lo is None else lo
+    hi = float("inf") if hi is None else hi
+    return sum(lo <= d <= hi for d in days)
+
+
 def time_to_kev_histogram(conn: sqlite3.Connection, since: str | None = None) -> dict:
     """Share of KEV entries in each publication->KEV bucket, edge vs non-edge.
     Only CVEs published after KEV launch (older ones measure CISA's backlog, not exploitation)."""
     out = {"buckets": [b[0] for b in BUCKETS], "series": {}}
     for name, flag in (("edge", 1), ("non_edge", 0)):
         days = _days(conn, since, flag)
-        counts = [sum(1 for d in days if (lo is None or d >= lo) and (hi is None or d <= hi))
-                  for _, lo, hi in BUCKETS]
+        counts = [_count_between(days, lo, hi) for _, lo, hi in BUCKETS]
         out["series"][name] = {"n": len(days), "counts": counts,
                                "shares": [c / len(days) if days else 0 for c in counts]}
     return out

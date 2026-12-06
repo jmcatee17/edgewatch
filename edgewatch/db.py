@@ -241,6 +241,28 @@ CREATE TABLE IF NOT EXISTS pipeline_state (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Append-only log of production model changes (freeze, promotion, exception): who and why.
+CREATE TABLE IF NOT EXISTS model_changes (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    active  TEXT,
+    shadow  TEXT,
+    by      TEXT,
+    reason  TEXT
+);
+
+-- Reports of a wrong brief, chat answer or score, from the "Report a problem" forms.
+CREATE TABLE IF NOT EXISTS feedback (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    at       TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    cve_id   TEXT,
+    note     TEXT NOT NULL,
+    status   TEXT NOT NULL DEFAULT 'open',
+    resolution TEXT
+);
 """
 
 

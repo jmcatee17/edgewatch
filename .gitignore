@@ -8,3 +8,5 @@ data/*.log
 models/
 data/preview_runs.json
 data/*.md5
+.gitnexus/
+.claude/launch.json

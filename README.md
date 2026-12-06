@@ -7,8 +7,24 @@ data, and from Week 2 on, the model's predictions and accuracy.
 For how everything fits together (data flow, schema, leakage controls, training,
 backend and frontend), see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-Built so far: data pipeline and labels (Week 1); scoring code, baselines and the
-Model performance page (Week 2); ModernBERT encoder (Week 3, Track A); LLM + LoRA and ensembles (Week 3, Track B).
+Built so far:
+
+- **Week 1:** data pipeline and labels.
+- **Week 2:** scoring code, baselines and the Model performance page.
+- **Week 3:** ModernBERT encoder (Track A); LLM + LoRA and ensembles (Track B).
+- **Week 4:** rolling evaluation, the pre-registered selection rule, freezing, the one-time
+  test scoring, and briefs from base Llama 3.2.
+- **Week 5:** production. Daily live scoring with lr-small active and EPSS in shadow, plus the
+  Today's brief, CVE and System health pages, the live scorecard and promotion.
+- **Part 2:** Ask EdgeWatch, a chat assistant with read-only tools, retrieval over vendor
+  advisories, grounding checks, and an accuracy and red-team evaluation: dev 40/40,
+  held-out 19/20 (run once), red team 16/16.
+- **Responsible AI:**
+  - [model card](docs/MODEL_CARD.md) and [data sheet](docs/DATASHEET.md);
+  - subgroup fairness, drift monitoring, a model change log and problem reports;
+  - ranking-aid labels, and a dual-use review.
+
+  See [docs/RESPONSIBLE_AI.md](docs/RESPONSIBLE_AI.md).
 
 ## Launch the dashboard
 
@@ -25,14 +41,18 @@ Then open **http://127.0.0.1:8000** in your browser.
 
 | Page | Address |
 |---|---|
-| Threat landscape | http://127.0.0.1:8000/landscape |
+| Today's brief (the ranked live queue) | http://127.0.0.1:8000/brief |
+| One CVE | http://127.0.0.1:8000/cve/CVE-2026-76418 |
 | Model performance | http://127.0.0.1:8000/performance |
+| Threat landscape | http://127.0.0.1:8000/landscape |
+| System health (checks, model changes, problem reports) | http://127.0.0.1:8000/health |
+| Ask EdgeWatch (chat) | http://127.0.0.1:8000/ask |
 | API reference (interactive) | http://127.0.0.1:8000/docs |
 
 - Stop it with **Ctrl-C** in that Terminal window.
 - The `source` and `export` lines are needed in **every new Terminal window or tab**.
-- The dashboard only reads the database, so it can run while another tab runs pipeline
-  commands. Refresh the page to see new data.
+- The dashboard only reads the database, apart from problem reports and the chat log, so it
+  can run while another tab runs pipeline commands. Refresh the page to see new data.
 - Other options: `edgewatch serve --port 8080` (different port),
   `edgewatch serve --reload` (restarts automatically when you edit code).
 - If the Model performance page is empty, run `edgewatch evaluate` first.
@@ -257,6 +277,9 @@ edgewatch rag build                   # chunk + embed (gte-large on the Mac's GP
 edgewatch chat "Why is CVE-2026-76418 ranked so high?" --show-tools
 edgewatch chat-eval build             # 60 questions from the database (20 held out)
 edgewatch chat-eval run               # dev questions; --split held_out for the final report
+edgewatch chat-eval run --ablation no_rag      # without retrieval (also: no_rewrite)
+edgewatch chat-eval build --split redteam      # 16 adversarial questions (see Responsible AI)
+edgewatch chat-eval run --split redteam
 edgewatch serve                       # then open /ask
 ```
 
@@ -275,9 +298,31 @@ Settings (`.env`): `EDGEWATCH_CHAT_MODEL` (default `gpt-6-luna`), `EDGEWATCH_CHA
 (`gpt-6.1-sol`, used for the one rewrite after a failed check), `EDGEWATCH_CHAT_DAILY_USD_CAP` (5),
 `EDGEWATCH_EMBED_MODEL` (`thenlper/gte-large`), `EDGEWATCH_ADVISORY_DELAY_S` (2).
 
+## Responsible AI
+
+What can go wrong, what guards against it, and the evidence:
+
+- [docs/RESPONSIBLE_AI.md](docs/RESPONSIBLE_AI.md): the overview.
+- [docs/MODEL_CARD.md](docs/MODEL_CARD.md): intended use, results with ranges, failure modes.
+- [docs/DATASHEET.md](docs/DATASHEET.md): sources, terms, label limits.
+
+```bash
+edgewatch fairness                    # recall at 10% by vendor size, KEV history, device category, text source
+edgewatch chat-eval run --split redteam   # prompt injection, attack requests, leading KEV questions, out of scope
+edgewatch feedback                    # open problem reports (from "Report a problem" on CVE and Ask pages)
+edgewatch feedback --resolve 3 --note "brief re-written with prompt v4"
+```
+
+On the dashboard:
+
+- Scores carry a "ranking aid" note with the model's live accuracy and its range, and briefs
+  are marked machine-written.
+- System health adds drift checks (EPSS scale; CVSS, EPSS and device mix; per-vendor flag
+  rates), an append-only log of every model change (who and why), and open problem reports.
+
 ## Schedule the daily job
 
-Edit the two paths in `deploy/com.edgewatch.daily.plist`, then:
+Replace `/Users/YOU/edgewatch` with the project path everywhere in `deploy/com.edgewatch.daily.plist` (or run `sed "s#/Users/YOU/edgewatch#$PWD#g"` on it), then:
 
 ```bash
 cp deploy/com.edgewatch.daily.plist ~/Library/LaunchAgents/
@@ -323,18 +368,26 @@ tagger also catches. Use it to find gaps.
 
 ```
 edgewatch/
-  cli.py              commands
+  cli.py              entry point; commands/ holds the parser and handlers by area
   pipeline.py         steps (kev, backfill, update, fill-gaps, snapshots, epss, labels, daily)
-  sources/            nvd.py, kev.py, cvelist.py, epss.py
+  sources/            nvd.py, kev.py, cvelist.py, epss.py, advisories.py
   edge.py             edge tagging, rules in edge_devices.toml
   labels.py           label + split construction
   db.py               SQLite schema (WAL mode), run tracking
   queries.py          read-only queries for the dashboard
+  modeling/           dataset, models, evaluation, selection, freeze, briefs, fairness
+  production.py       live scoring, Today's brief, live scorecard
+  health.py, monitoring.py, changelog.py, feedback.py   System health and accountability
+  chat/               Ask EdgeWatch (tools, retrieval, grounding, agent, eval, red team)
   web/app.py          FastAPI: /api/* JSON + pages
-  web/templates, web/static   Jinja2 pages, CSS, chart code (Chart.js vendored, works offline)
-tests/
+  web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)
+tests/                pytest (helpers.py: shared fixtures)
 deploy/               launchd job
+docs/                 ARCHITECTURE.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_AI.md
 ```
+
+Code quality: every file must pass the [Topos](https://github.com/Krv-Labs/topos) gates
+(`topos evaluate . -r`); see CLAUDE.md for the loop.
 
 ## Troubleshooting
 

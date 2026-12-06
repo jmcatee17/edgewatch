@@ -135,27 +135,25 @@ def classify(
     description: str | None = None,
 ) -> EdgeMatch | None:
     """Return the first edge match, trying the strongest evidence first."""
-    for vendor, product in cpe_pairs or []:
-        m = match_pair(vendor, product, "cpe")
-        if m:
-            return m
-    for vendor, product in cna_affected or []:
-        m = match_pair(vendor, product, "cna_affected")
-        if m:
-            return m
-    if kev:
-        vendor_project, product, extra_text = kev
-        m = match_pair(vendor_project, product, "kev")
-        if m:
-            return m
-        # KEV often says "Multiple Products"; fall back to its name/description
-        r = _vendor_by_key(vendor_project)
-        if r:
-            cat = r.match_product(norm_text(extra_text))
-            if cat:
-                return EdgeMatch(r.name, cat, "kev", r.segment)
+    m = _first_pair_match(cpe_pairs, "cpe") or _first_pair_match(cna_affected, "cna_affected")
+    if m is None and kev:
+        m = _kev_match(*kev)
     # Description only when there are no structured product facts to go on;
     # if NVD or the CNA listed products and none were edge, trust that over free text.
-    if description and not cpe_pairs and not cna_affected:
-        return match_text(description)
-    return None
+    if m is None and description and not cpe_pairs and not cna_affected:
+        m = match_text(description)
+    return m
+
+
+def _first_pair_match(pairs, rule_name: str) -> EdgeMatch | None:
+    return next((m for vendor, product in pairs or [] if (m := match_pair(vendor, product, rule_name))), None)
+
+
+def _kev_match(vendor_project: str, product: str, extra_text: str) -> EdgeMatch | None:
+    m = match_pair(vendor_project, product, "kev")
+    if m:
+        return m
+    # KEV often says "Multiple Products"; fall back to its name/description
+    r = _vendor_by_key(vendor_project)
+    cat = r.match_product(norm_text(extra_text)) if r else None
+    return EdgeMatch(r.name, cat, "kev", r.segment) if cat else None

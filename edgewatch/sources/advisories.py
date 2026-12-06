@@ -86,6 +86,13 @@ def candidate_urls(conn) -> list[dict]:
     return out
 
 
+def _title_text(title) -> str | None:
+    """trafilatura sometimes returns the title as a list of strings (seen on draytek.com)."""
+    if isinstance(title, (list, tuple)):
+        title = " ".join(str(x) for x in title if x)
+    return (str(title).strip() or None) if title else None
+
+
 class Fetcher:
     def __init__(self, delay: float | None = None, browser: bool = True, session: requests.Session | None = None):
         self.delay = settings.advisory_delay_s if delay is None else delay
@@ -122,7 +129,7 @@ class Fetcher:
         import trafilatura
         text = trafilatura.extract(html, url=url, include_tables=True, include_comments=False, favor_recall=True)
         meta = trafilatura.extract_metadata(html)
-        return (meta.title if meta else None), text
+        return _title_text(meta.title if meta else None), text
 
     def _browser_html(self, url: str) -> str | None:
         try:
@@ -162,6 +169,16 @@ class Fetcher:
             self._pw.stop()
             self._pw = None
 
+    def _rendered(self, url: str, title, text):
+        """(title, text, method), taking the headless browser's text when it found more."""
+        html = self._browser_html(url)
+        if not html:
+            return title, text, "http"
+        t2, x2 = self.extract(html, url)
+        if x2 and len(x2) > len(text or ""):
+            return t2 or title, x2, "browser"
+        return title, text, "http"
+
     def fetch(self, url: str) -> dict:
         domain = urlparse(url).hostname or ""
         if not self.allowed(url):
@@ -175,42 +192,54 @@ class Fetcher:
         if r.status_code == 200 and "html" in r.headers.get("content-type", "html"):
             title, text = self.extract(r.text, url)
         if (not text or len(text) < 300) and self.browser and r.status_code in (200, 403):
-            html = self._browser_html(url)
-            if html:
-                t2, x2 = self.extract(html, url)
-                if x2 and len(x2) > len(text or ""):
-                    title, text, method = t2 or title, x2, "browser"
-        if r.status_code != 200 and not text:
-            return {"status": f"http_{r.status_code}"}
-        if not text or len(text) < 200:
-            return {"status": "empty", "title": title, "method": method}
-        return {"status": "ok", "title": title, "text": text[:MAX_TEXT], "method": method}
+            title, text, method = self._rendered(url, title, text)
+        return _outcome(r.status_code, title, text, method)
+
+
+def _outcome(status_code: int, title, text, method: str) -> dict:
+    if status_code != 200 and not text:
+        return {"status": f"http_{status_code}"}
+    if not text or len(text) < 200:
+        return {"status": "empty", "title": title, "method": method}
+    return {"status": "ok", "title": title, "text": text[:MAX_TEXT], "method": method}
+
+
+def _advisory_todo(limit: int | None, retry: bool, vendors: list[str] | None) -> tuple[list, list]:
+    """(candidate URLs, those to fetch now: never fetched, or failed when retrying)."""
+    with connect() as conn:
+        cands = _for_vendors(candidate_urls(conn), vendors)
+        done = {r["url"]: r["status"] for r in conn.execute("SELECT url, status FROM advisories")}
+    todo = [c for c in cands if c["url"] not in done or (retry and done[c["url"]] != "ok")]
+    return cands, todo[:limit] if limit else todo
+
+
+def _for_vendors(cands: list[dict], vendors: list[str] | None) -> list[dict]:
+    if not vendors:
+        return cands
+    vl = {v.lower() for v in vendors}
+    return [c for c in cands if c["vendor"].lower() in vl]
+
+
+def _store_advisory(c: dict, res: dict) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO advisories (url, domain, cve_ids, vendor, status, title, text, method,
+                   fetched_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (c["url"], c["domain"], json.dumps(c["cve_ids"]), c["vendor"], res["status"], res.get("title"),
+             res.get("text"), res.get("method"), utcnow()))
 
 
 def fetch_advisories(limit: int | None = None, retry: bool = False, fetcher: Fetcher | None = None,
                      vendors: list[str] | None = None) -> dict:
     """Fetch advisory pages not fetched yet (and, with retry, those that failed)."""
-    with connect() as conn:
-        cands = candidate_urls(conn)
-        done = {r["url"]: r["status"] for r in conn.execute("SELECT url, status FROM advisories")}
-    if vendors:
-        vl = {v.lower() for v in vendors}
-        cands = [c for c in cands if c["vendor"].lower() in vl]
-    todo = [c for c in cands if c["url"] not in done or (retry and done[c["url"]] != "ok")]
-    if limit:
-        todo = todo[:limit]
+    cands, todo = _advisory_todo(limit, retry, vendors)
     f = fetcher or Fetcher()
     counts: dict[str, int] = defaultdict(int)
     try:
         for i, c in enumerate(todo, 1):
             res = f.fetch(c["url"])
             counts[res["status"]] += 1
-            with connect() as conn:
-                conn.execute(
-                    """INSERT OR REPLACE INTO advisories (url, domain, cve_ids, vendor, status, title, text, method,
-                           fetched_at) VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (c["url"], c["domain"], json.dumps(c["cve_ids"]), c["vendor"], res["status"], res.get("title"),
-                     res.get("text"), res.get("method"), utcnow()))
+            _store_advisory(c, res)
             if i % 25 == 0 or i == len(todo):
                 log.info("advisories: %d / %d (%s)", i, len(todo), dict(counts))
     finally:

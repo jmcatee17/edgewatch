@@ -1,0 +1,4 @@
+# Topos ignore rules: trained model folders, data and test fixtures are not source
+models/
+data/
+tests/fixtures/

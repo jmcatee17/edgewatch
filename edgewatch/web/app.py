@@ -1,6 +1,7 @@
 """FastAPI app: JSON API under /api, server-rendered pages at /.
 
-The web app only reads. The pipeline writes; SQLite WAL lets both run at once.
+The web app only reads, except for problem reports (POST /api/feedback) and Ask EdgeWatch's
+chat log. The pipeline writes; SQLite WAL lets both run at once.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import queries
 from ..config import settings
@@ -239,9 +240,23 @@ def api_scorecard(conn=Depends(db)):
 
 @app.get("/api/health/detail", tags=["system"])
 def api_health_detail(conn=Depends(db)):
-    """Pipeline jobs, data freshness, live coverage and integrity checks."""
-    from .. import production
-    return production.health(conn)
+    """Pipeline jobs, data freshness, live coverage, drift and integrity checks, model change log."""
+    from .. import health
+    return health.health(conn)
+
+
+class Report(BaseModel):
+    kind: Literal["brief", "answer", "score", "other"]
+    note: str = Field(min_length=5, max_length=2000)
+    cve_id: str | None = Field(None, max_length=40)
+
+
+@app.post("/api/feedback", tags=["system"], status_code=201)
+def api_feedback(report: Report):
+    """Report a wrong brief, chat answer or score; listed on System health until resolved."""
+    from .. import feedback
+    with connect() as conn:
+        return {"id": feedback.add(conn, report.kind, report.note, report.cve_id)}
 
 
 # ------------------------------------------------------------ pages

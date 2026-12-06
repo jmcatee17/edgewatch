@@ -23,10 +23,12 @@
       <p><b>Retrieval.</b> Vendor advisories, KEV entries, briefs and the project docs are searched by keyword and by meaning; quoted passages are cited with numbered links.</p>
       <p><b>Checked.</b> Before an answer is shown, CVE ids, figures, KEV claims and citations are checked against what the tools returned. A failed check gets one rewrite; anything still unverified is marked.</p>
       <p><b>Day one vs hindsight.</b> Scores use only what was known at publication. Whether CISA later listed a CVE in KEV is labelled as hindsight.</p>
+      <p><b>Check before acting.</b> Answers are machine-written. Scores are a ranking for triage, not proof of exploitation, and come with the model's live accuracy.</p>
       <p style="color:var(--text-3)">Model: <span class="mono">{{ model }}</span> via OpenAI. Only public vulnerability data is sent.</p>
+      <div id="ask-report"></div>
     </div>
   </section>
 </div>
 <script src="https://cdn.platform.openai.com/deployments/chatkit/chatkit.js" async></script>
-<script src="/static/chat.js"></script>
+<script type="module" src="/static/chat.js"></script>
 {% endblock %}

@@ -64,3 +64,21 @@ def test_pages(client):
     assert client.get("/api/brief").json()["rows"] == []                 # nothing frozen yet
     h = client.get("/api/health/detail").json()
     assert {c["check"] for c in h["checks"]} >= {"kev fresh", "frozen weights unchanged"}
+
+
+@pytest.mark.parametrize("body", [{"kind": "brief", "note": "no"}, {"kind": "praise", "note": "a long enough note"},
+                                  {"kind": "answer", "note": "x" * 2001}])
+def test_feedback_rejects_bad_reports(client, body):
+    assert client.post("/api/feedback", json=body).status_code == 422
+
+
+def test_feedback_is_listed_on_health_until_resolved(client):
+    r = client.post("/api/feedback", json={"kind": "brief", "note": "brief invents a patch", "cve_id": "cve-2024-3400"})
+    assert r.status_code == 201
+    (rep,) = client.get("/api/health/detail").json()["reports"]
+    assert (rep["id"], rep["cve_id"], rep["kind"]) == (r.json()["id"], "CVE-2024-3400", "brief")
+    from edgewatch.db import connect
+    from edgewatch.feedback import resolve
+    with connect() as conn:
+        assert resolve(conn, rep["id"], "checked against the advisory; prompt v4 fixes it")
+    assert client.get("/api/health/detail").json()["reports"] == []

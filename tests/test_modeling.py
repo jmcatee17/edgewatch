@@ -66,7 +66,7 @@ def _frame(n=60, pos_idx=(0, 1, 2)):
     start = date(2025, 1, 6)
     pub = [start + timedelta(days=i % 50) for i in range(n)]
     lab = [1.0 if i in pos_idx else 0.0 for i in range(n)]
-    kev = [str(p + timedelta(days=10)) if l else None for p, l in zip(pub, lab)]
+    kev = [str(p + timedelta(days=10)) if y else None for p, y in zip(pub, lab)]
     df = pd.DataFrame({"cve_id": [f"CVE-{i}" for i in range(n)], "published": pub, "label": lab,
                        "kev_date_added": kev, "segment": ["core"] * n})
     df["week"] = [d - timedelta(days=d.weekday()) for d in df["published"]]

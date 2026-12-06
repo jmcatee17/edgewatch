@@ -1,5 +1,6 @@
 """Tests for the parts where a silent bug would corrupt the dataset:
 edge tagging, NVD parsing, publication snapshots (leakage), and labels."""
+import contextlib
 from datetime import date, datetime, timezone
 
 import pytest
@@ -8,6 +9,7 @@ from edgewatch import edge, store
 from edgewatch.db import connect, init_db
 from edgewatch.labels import build_labels
 from edgewatch.sources import cvelist, nvd
+from helpers import expect
 
 
 # ------------------------------------------------------------------ edge tagging
@@ -176,13 +178,12 @@ def test_labels(tmpdb):
         rows = {r["cve_id"]: dict(r) for r in conn.execute("SELECT * FROM labels")}
 
     assert set(rows) == {"CVE-A", "CVE-B", "CVE-C", "CVE-D", "CVE-E", "CVE-NONEDGE"}
-    assert (rows["CVE-A"]["label_30"], rows["CVE-A"]["days_to_kev"]) == (1, 10)
-    assert (rows["CVE-B"]["label_30"], rows["CVE-B"]["label_60"]) == (0, 1)
-    assert (rows["CVE-C"]["label_30"], rows["CVE-C"]["label_90"]) == (0, 0)
-    assert (rows["CVE-D"]["label_30"], rows["CVE-D"]["days_to_kev"]) == (1, -2)
-    assert rows["CVE-E"]["label_30"] is None and rows["CVE-E"]["split"] == "live"
-    assert rows["CVE-A"]["split"] == "train" and rows["CVE-NONEDGE"]["split"] == "val"
-    assert rows["CVE-A"]["is_edge"] == 1 and rows["CVE-NONEDGE"]["is_edge"] == 0
+    expect(rows["CVE-A"], label_30=1, days_to_kev=10, split="train", is_edge=1)
+    expect(rows["CVE-B"], label_30=0, label_60=1)
+    expect(rows["CVE-C"], label_30=0, label_90=0)
+    expect(rows["CVE-D"], label_30=1, days_to_kev=-2)
+    expect(rows["CVE-E"], label_30=None, split="live")
+    expect(rows["CVE-NONEDGE"], split="val", is_edge=0)
 
 
 def test_nvd_record_not_overwritten_by_cvelist(tmpdb):
@@ -214,9 +215,12 @@ def test_epss_splits_rejected_batches(monkeypatch):
     assert out["CVE-2024-0"] == (0.5, 0.9)
 
 
-def test_segments_and_sampling(tmpdb):
+def test_edge_segments():
     assert edge.match_pair("tenda", "ac15_firmware", "cpe").segment == "soho"
     assert edge.match_pair("fortinet", "fortios", "cpe").segment == "core"
+
+
+def test_segments_and_sampling(tmpdb):
     with connect(tmpdb) as conn:
         store.upsert_cves(conn, [
             _cve("CVE-CORE", "2023-01-01T00:00:00+00:00", desc="Fortinet FortiOS bug"),
@@ -226,12 +230,12 @@ def test_segments_and_sampling(tmpdb):
         conn.execute("INSERT INTO kev (cve_id, date_added, ingested_at) VALUES ('CVE-POS','2023-01-05','x')")
         build_labels(conn, today=date(2026, 11, 1))
         rows = {r["cve_id"]: dict(r) for r in conn.execute("SELECT * FROM labels")}
-    assert rows["CVE-CORE"]["segment"] == "core" and rows["CVE-CORE"]["in_sample"] == 1
-    assert rows["CVE-SOHO"]["segment"] == "soho"
-    assert rows["CVE-POS"]["in_sample"] == 1 and rows["CVE-POS"]["sample_weight"] == 1
-    sampled = [r for k, r in rows.items() if k.startswith("CVE-N") and r["in_sample"]]
-    assert 10 < len(sampled) < 70              # about 9% of 400
-    assert all(abs(r["sample_weight"] - 1 / 0.09) < 1e-9 for r in sampled)
+    expect(rows["CVE-CORE"], segment="core", in_sample=1)
+    expect(rows["CVE-SOHO"], segment="soho")
+    expect(rows["CVE-POS"], in_sample=1, sample_weight=1)
+    weights = [r["sample_weight"] for k, r in rows.items() if k.startswith("CVE-N") and r["in_sample"]]
+    assert 10 < len(weights) < 70              # about 9% of 400
+    assert weights == pytest.approx([1 / 0.09] * len(weights), abs=1e-9)
 
 
 def test_migration_adds_columns(tmp_path):
@@ -256,7 +260,8 @@ def test_old_labels_rebuilt_before_snapshots(tmp_path, monkeypatch):
                 "kev_date_added TEXT, days_to_kev INTEGER, label_30 INTEGER, label_60 INTEGER, label_90 INTEGER, "
                 "split TEXT NOT NULL, built_at TEXT NOT NULL)")
     old.execute("INSERT INTO labels VALUES ('CVE-1','2023-01-01',0,NULL,NULL,0,0,0,'train','x')")
-    old.commit(); old.close()
+    old.commit()
+    old.close()
     init_db(path)
     with connect(path) as conn:   # migrated rows must NOT default into the sample
         assert conn.execute("SELECT in_sample FROM labels").fetchone()[0] == 0
@@ -305,9 +310,8 @@ def test_cna_upgrade_needs_a_description():
     assert cna_upgrade(_snap("current_fallback"), {**CNA, "description_current": None}) is None
 
 
-def test_step_cna_fallback_updates_only_fallbacks(tmp_path, monkeypatch):
-    from edgewatch import pipeline
-    path = tmp_path / "s.db"
+def _fallback_db(path):
+    """Snapshots: two in-sample fallbacks, one NVD history, one fallback outside the sample."""
     init_db(path)
     with connect(path) as conn:
         for cid, src in (("CVE-2022-1", "current_fallback"), ("CVE-2024-2", "nvd_history"),
@@ -318,15 +322,23 @@ def test_step_cna_fallback_updates_only_fallbacks(tmp_path, monkeypatch):
                          "VALUES (?, '2022-01-01', 0, 'train', 'x', 1)",
                          [("CVE-2022-1",), ("CVE-2024-2",), ("CVE-2022-3",)])
         conn.execute("INSERT INTO cve_snapshots VALUES ('CVE-2022-9','x','t','[]',NULL,NULL,'[]','current_fallback',0,'x')")
+
+
+def test_step_cna_fallback_updates_only_fallbacks(tmp_path, monkeypatch):
+    from edgewatch import pipeline
+    path = tmp_path / "s.db"
+    _fallback_db(path)
     monkeypatch.setattr(pipeline, "connect", lambda *a, **k: connect(path))
-    monkeypatch.setattr(pipeline, "track_run", lambda job, path_=None: __import__("contextlib").nullcontext({}))
+    monkeypatch.setattr(pipeline, "track_run", lambda job, path_=None: contextlib.nullcontext({}))
     monkeypatch.setattr(pipeline.cvelist, "fetch_record", lambda cid: {"cid": cid})
     monkeypatch.setattr(pipeline.cvelist, "parse_record",
                         lambda rec: None if rec.get("cid") == "CVE-2022-3" else {**CNA})
     assert pipeline.step_cna_fallback() == 1
     with connect(path) as conn:
         rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT cve_id, snapshot_source, description FROM cve_snapshots")}
-    assert rows["CVE-2022-1"] == ("cna_record", "Original vendor text.")
-    assert rows["CVE-2024-2"] == ("nvd_history", "current text")          # untouched
-    assert rows["CVE-2022-3"] == ("current_fallback", "current text")     # no CNA record: left for retry
-    assert rows["CVE-2022-9"][0] == "current_fallback"                    # outside the sample: skipped
+    assert {k: v for k, v in rows.items() if k != "CVE-2022-9"} == {
+        "CVE-2022-1": ("cna_record", "Original vendor text."),
+        "CVE-2024-2": ("nvd_history", "current text"),             # untouched
+        "CVE-2022-3": ("current_fallback", "current text"),        # no CNA record: left for retry
+    }
+    assert rows["CVE-2022-9"][0] == "current_fallback"            # outside the sample: skipped

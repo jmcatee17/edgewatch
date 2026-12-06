@@ -33,28 +33,55 @@ def _iso(ts: str | None) -> str | None:
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 
 
+_CVSS_KEYS = (("cvssV3_1", "3.1"), ("cvssV3_0", "3.0"), ("cvssV4_0", "4.0"), ("cvssV2_0", "2.0"))
+
+
+def _pick_cvss(metrics: list[dict]) -> tuple:
+    """First metric block's highest CVSS version: (version, score, vector, severity)."""
+    for m in metrics:
+        hit = next(((key, ver) for key, ver in _CVSS_KEYS if key in m), None)
+        if hit:
+            d = m[hit[0]]
+            return hit[1], d.get("baseScore"), d.get("vectorString"), d.get("baseSeverity")
+    return None, None, None, None
+
+
+def _cwe_of(d: dict) -> str | None:
+    if d.get("cweId"):
+        return d["cweId"]
+    m = re.search(r"CWE-\d+", d.get("description", ""))
+    return m.group(0) if m else None
+
+
+def _affected(cna: dict) -> list[list[str]]:
+    return [[a.get("vendor", ""), a.get("product", "")] for a in cna.get("affected", [])
+            if a.get("vendor") or a.get("product")]
+
+
+def _english(descriptions: list[dict]) -> str | None:
+    return next((d["value"] for d in descriptions if d.get("lang", "").startswith("en")), None)
+
+
+def _cna_fields(cna: dict) -> dict:
+    """Description, CVSS, CWEs, products and references from the CNA container."""
+    version, score, vector, severity = _pick_cvss(cna.get("metrics", []))
+    found = (_cwe_of(d) for pt in cna.get("problemTypes", []) for d in pt.get("descriptions", []))
+    return {
+        "cna_affected": _affected(cna),
+        "description_current": _english(cna.get("descriptions", [])),
+        "cvss_version": version,
+        "cvss_score": score,
+        "cvss_vector": vector,
+        "cvss_severity": severity,
+        "cwe_ids": sorted({c for c in found if c}),
+        "references_current": [r["url"] for r in cna.get("references", []) if r.get("url")],
+    }
+
+
 def parse_record(rec: dict) -> dict | None:
     meta = rec.get("cveMetadata", {})
     if meta.get("state") != "PUBLISHED":
         return None
-    cna = rec.get("containers", {}).get("cna", {})
-    desc = next((d["value"] for d in cna.get("descriptions", []) if d.get("lang", "").startswith("en")), None)
-
-    version = score = vector = severity = None
-    for m in cna.get("metrics", []):
-        for key, ver in (("cvssV3_1", "3.1"), ("cvssV3_0", "3.0"), ("cvssV4_0", "4.0"), ("cvssV2_0", "2.0")):
-            if key in m:
-                d = m[key]
-                version, score, vector, severity = ver, d.get("baseScore"), d.get("vectorString"), d.get("baseSeverity")
-                break
-        if version:
-            break
-
-    cwes = sorted({d.get("cweId") or m.group(0)
-                   for pt in cna.get("problemTypes", []) for d in pt.get("descriptions", [])
-                   if (d.get("cweId") or (m := re.search(r"CWE-\d+", d.get("description", ""))))})
-    affected = [[a.get("vendor", ""), a.get("product", "")] for a in cna.get("affected", [])
-                if a.get("vendor") or a.get("product")]
     return {
         "cve_id": meta["cveId"],
         "published": _iso(meta.get("datePublished")),
@@ -63,12 +90,5 @@ def parse_record(rec: dict) -> dict | None:
         "vuln_status": "Published",
         "assigner": meta.get("assignerShortName"),
         "cpe_pairs": [],
-        "cna_affected": affected,
-        "description_current": desc,
-        "cvss_version": version,
-        "cvss_score": score,
-        "cvss_vector": vector,
-        "cvss_severity": severity,
-        "cwe_ids": cwes,
-        "references_current": [r["url"] for r in cna.get("references", []) if r.get("url")],
+        **_cna_fields(rec.get("containers", {}).get("cna", {})),
     }

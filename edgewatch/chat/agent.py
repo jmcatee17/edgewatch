@@ -54,7 +54,8 @@ How to answer:
   label it ("CISA later added it to KEV on ...").
 - A score is a ranking for triage, not proof of exploitation. "Flagged" means in the model's top 10%.
   Never say a CVE is exploited unless KEV lists it. Quote ranks as returned ("rank 12 of 479",
-  "top 2.5%"); never work out a rank yourself.
+  "top 2.5%"); never work out a rank yourself. When an answer gives a model's score or rank, add one
+  line with the production model's live recall at the 10% budget and its range, from scorecard.
 - If the queue is empty, say how many recent CVEs are still awaiting a score (scoring waits up to
   7 days for EPSS) and offer a longer window or the most recent flagged CVEs.
 - Asked for your opinion on which CVEs matter most, answer from EdgeWatch's ranking, KEV status and
@@ -132,6 +133,68 @@ async def _run(agent, inp, max_turns):
     return res, calls, int(u.input_tokens or 0), int(u.output_tokens or 0)
 
 
+def _model_name(model) -> str:
+    if isinstance(model, str):
+        return model
+    return getattr(model, "model", None) or (settings.chat_model if model is None else type(model).__name__)
+
+
+def _check_budget(log_turn: bool) -> None:
+    cap = settings.chat_daily_usd_cap
+    if cap > 0 and log_turn and spent_today() >= cap:
+        raise CostCapReached(f"daily chat budget of ${cap:.2f} reached")
+
+
+async def _rewrite(res, calls: list, g: dict, question: str, rewrite_model, tools) -> dict:
+    """One more pass after a failed fact check, with the problems listed."""
+    fix = ("Your draft answer failed EdgeWatch's fact check:\n- " + "\n- ".join(g["problems"]) +
+           "\nRewrite the answer. Use the tools again if you need to; remove any fact you cannot support "
+           "from tool results; keep correct citations.")
+    rm = rewrite_model or settings.chat_model_escalation
+    rname = rm if isinstance(rm, str) else type(rm).__name__
+    res2, calls2, ti2, to2 = await _run(build_agent(rm, tools), res.to_input_list() + [{"role": "user", "content": fix}],
+                                        settings.chat_max_turns)
+    answer2 = str(res2.final_output or "").strip()
+    calls = calls + calls2
+    g2 = grounding.check(answer2, calls, question)
+    return {"res": res2, "calls": calls, "answer": answer2, "ti": ti2, "to": to2, "cost": _cost(rname, ti2, to2),
+            "grounding": {**g2, "rewritten": True, "first_problems": g["problems"]}}
+
+
+def _shown(answer: str, calls: list, g: dict, link_base: str) -> str:
+    shown = grounding.linkify(answer, calls, link_base)
+    if not g["ok"]:
+        shown += ("\n\n_Note: EdgeWatch could not verify every detail above against its data "
+                  f"({'; '.join(p.split(':')[0] for p in g['problems'])}). Check the linked records._")
+    return shown
+
+
+def _log_turn(out: dict, thread_id: str | None) -> int:
+    with connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO chat_turns (thread_id, question, answer, model, tool_calls, grounding, input_tokens,
+                   output_tokens, cost_usd, seconds, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (thread_id, out["question"], out["answer"], out["model"], json.dumps(out["tool_calls"], default=str),
+             json.dumps(out["grounding"]), out["input_tokens"], out["output_tokens"], out["cost_usd"],
+             out["seconds"], utcnow()))
+        return cur.lastrowid
+
+
+async def _answer(question: str, history, model, rewrite_model, tools, rewrite: bool) -> dict:
+    """Run the agent, fact-check the answer, and rewrite it once if the check fails."""
+    name = _model_name(model)
+    inp = (history or []) + [{"role": "user", "content": question}]
+    res, calls, ti, to = await _run(build_agent(model, tools), inp, settings.chat_max_turns)
+    answer = str(res.final_output or "").strip()
+    g = {**grounding.check(answer, calls, question), "rewritten": False}
+    turn = {"res": res, "calls": calls, "answer": answer, "grounding": g, "ti": ti, "to": to,
+            "cost": _cost(name, ti, to), "name": name}
+    if g["ok"] or not rewrite:
+        return turn
+    r = await _rewrite(res, calls, g, question, rewrite_model, tools)
+    return {**r, "name": name, "ti": ti + r["ti"], "to": to + r["to"], "cost": turn["cost"] + r["cost"]}
+
+
 async def aask(question: str, history: list | None = None, thread_id: str | None = None,
                model=None, rewrite_model=None, log_turn: bool = True, on_tool=None, link_base: str = "",
                tools: dict | None = None, rewrite: bool = True) -> dict:
@@ -140,50 +203,17 @@ async def aask(question: str, history: list | None = None, thread_id: str | None
     _setup()
     if on_tool is not None:
         _on_tool.set(on_tool)
-    if settings.chat_daily_usd_cap > 0 and log_turn and spent_today() >= settings.chat_daily_usd_cap:
-        raise CostCapReached(f"daily chat budget of ${settings.chat_daily_usd_cap:.2f} reached")
+    _check_budget(log_turn)
     t0 = time.monotonic()
-    agent = build_agent(model, tools)
-    name = model if isinstance(model, str) else getattr(model, "model", None) or (
-        settings.chat_model if model is None else type(model).__name__)
-    inp = (history or []) + [{"role": "user", "content": question}]
-    res, calls, ti, to = await _run(agent, inp, settings.chat_max_turns)
-    cost = _cost(name, ti, to)
-    answer = str(res.final_output or "").strip()
-    g = grounding.check(answer, calls, question)
-    g["rewritten"] = False
-    if not g["ok"] and rewrite:
-        fix = ("Your draft answer failed EdgeWatch's fact check:\n- " + "\n- ".join(g["problems"]) +
-               "\nRewrite the answer. Use the tools again if you need to; remove any fact you cannot support "
-               "from tool results; keep correct citations.")
-        rm = rewrite_model or settings.chat_model_escalation
-        agent2 = build_agent(rm, tools)
-        rname = rm if isinstance(rm, str) else type(rm).__name__
-        res2, calls2, ti2, to2 = await _run(agent2, res.to_input_list() + [{"role": "user", "content": fix}],
-                                            settings.chat_max_turns)
-        cost += _cost(rname, ti2, to2)
-        ti, to = ti + ti2, to + to2
-        answer2 = str(res2.final_output or "").strip()
-        g2 = grounding.check(answer2, calls + calls2, question)
-        calls = calls + calls2
-        answer, g = answer2, {**g2, "rewritten": True, "first_problems": g["problems"]}
-        res = res2
-    shown = grounding.linkify(answer, calls, link_base)
-    if not g["ok"]:
-        shown += ("\n\n_Note: EdgeWatch could not verify every detail above against its data "
-                  f"({'; '.join(p.split(':')[0] for p in g['problems'])}). Check the linked records._")
-    out = {"question": question, "answer": answer, "shown": shown, "model": name, "grounding": g,
+    t = await _answer(question, history, model, rewrite_model, tools, rewrite)
+    calls, g = t["calls"], t["grounding"]
+    out = {"question": question, "answer": t["answer"], "shown": _shown(t["answer"], calls, g, link_base),
+           "model": t["name"], "grounding": g,
            "tool_calls": [{"name": c["name"], "args": c["args"]} for c in calls], "calls": calls,
-           "input_tokens": ti, "output_tokens": to, "cost_usd": round(cost, 6),
-           "seconds": round(time.monotonic() - t0, 2), "history": res.to_input_list()}
+           "input_tokens": t["ti"], "output_tokens": t["to"], "cost_usd": round(t["cost"], 6),
+           "seconds": round(time.monotonic() - t0, 2), "history": t["res"].to_input_list()}
     if log_turn:
-        with connect() as conn:
-            cur = conn.execute(
-                """INSERT INTO chat_turns (thread_id, question, answer, model, tool_calls, grounding, input_tokens,
-                       output_tokens, cost_usd, seconds, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (thread_id, question, answer, name, json.dumps(out["tool_calls"], default=str),
-                 json.dumps(g), ti, to, out["cost_usd"], out["seconds"], utcnow()))
-            out["turn_id"] = cur.lastrowid
+        out["turn_id"] = _log_turn(out, thread_id)
     return out
 
 

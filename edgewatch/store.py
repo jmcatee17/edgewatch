@@ -33,17 +33,26 @@ def tag_cve(rec: dict) -> dict:
     cna = [tuple(p) for p in rec.get("cna_affected") or []]
     m = edge.classify(cpes, cna, None, rec.get("description_current"))
     rec["is_edge"] = int(m is not None)
-    rec["edge_vendor"] = m.vendor if m else None
-    rec["edge_category"] = m.category if m else None
-    rec["edge_rule"] = m.rule if m else None
-    rec["edge_segment"] = m.segment if m else None
-    pairs = cpes or cna
-    pair = (None, None)
-    if pairs:
-        pair = next((p for p in pairs if m and edge.match_pair(p[0], p[1], m.rule)), pairs[0])
+    rec.update(_edge_fields(m))
+    pair = _display_pair(cpes or cna, m)
     rec["vendor"] = m.vendor if m else pair[0]
     rec["product"] = pair[1]
     return rec
+
+
+def _edge_fields(m) -> dict:
+    if m is None:
+        return dict.fromkeys(("edge_vendor", "edge_category", "edge_rule", "edge_segment"))
+    return {"edge_vendor": m.vendor, "edge_category": m.category, "edge_rule": m.rule, "edge_segment": m.segment}
+
+
+def _display_pair(pairs: list[tuple], m) -> tuple:
+    """The vendor/product pair to show: the one the edge rule matched, else the first listed."""
+    if not pairs:
+        return (None, None)
+    if m is None:
+        return pairs[0]
+    return next((p for p in pairs if edge.match_pair(p[0], p[1], m.rule)), pairs[0])
 
 
 def upsert_cves(conn: sqlite3.Connection, records: list[dict]) -> int:
