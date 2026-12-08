@@ -154,7 +154,11 @@ From `edgewatch fairness`; details in [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md#2-ve
   - Each brief runs through automatic checks: false exploitation claims, wrong CVSS or KEV
     counts, other CVE ids, named threat actors, invented fix versions, "no fix" claims,
     length, and exploit detail.
-  - Briefs are labelled machine-written. Human review is pending (see RESPONSIBLE_AI.md §3).
+  - Briefs are labelled machine-written. Review of 30 validation briefs (1 by the project
+    owner, 29 by an AI reviewer acting as an analyst): 23 accurate (77%, range 62–87%),
+    mean usefulness 2.8/5. The errors were misread products, a played-down headline,
+    inverted reasoning and garbled numbers; most accurate briefs give generic mitigations
+    (RESPONSIBLE_AI.md §3).
 - **Advisory reading and the weekly summary** (Part 3). The chat model reads vendor
   advisories into fields, each kept only if its quote is found on the page, and writes a
   weekly summary from computed facts, checked by the regexes and the judge. Neither feeds the
