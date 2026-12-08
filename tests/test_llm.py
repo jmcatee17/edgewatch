@@ -8,7 +8,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from edgewatch.db import connect, init_db
 from edgewatch.modeling.metrics import paired_bootstrap
 
 from test_encoder import _frame
@@ -123,7 +122,6 @@ def _tiny_llama(path, texts):
 @needs_mlx
 def test_llm_lora_trains_scores_and_saves(tmp_path):
     from edgewatch.modeling.llm import LLMModel, messages
-    from edgewatch.modeling.text import build_text
     df = _frame(200)
     base = tmp_path / "tiny-llama"
     base.mkdir()

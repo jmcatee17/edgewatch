@@ -22,6 +22,8 @@ dependencies = [
 dev = ["pytest>=8", "httpx>=0.27"]
 encoder = ["torch>=2.6", "transformers>=5"]
 llm = ["mlx-lm>=0.31"]
+chat = ["openai>=2", "openai-agents>=0.24", "openai-chatkit>=1.6", "sentence-transformers>=3",
+        "trafilatura>=2", "lxml_html_clean", "playwright>=1.45"]
 
 [project.scripts]
 edgewatch = "edgewatch.cli:main"

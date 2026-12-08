@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Replace /Users/YOU/edgewatch with the project path (two places below). -->
+<!-- Replace /Users/YOU/edgewatch with the project path (every occurrence below). -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.edgewatch.daily</string>
@@ -10,6 +10,9 @@
     <string>daily</string>
   </array>
   <key>WorkingDirectory</key><string>/Users/YOU/edgewatch</string>
+  <!-- Python 3.13 skips hidden .pth files, so the editable install needs this (see README, Troubleshooting). -->
+  <key>EnvironmentVariables</key>
+  <dict><key>PYTHONPATH</key><string>/Users/YOU/edgewatch</string></dict>
   <key>StartCalendarInterval</key>
   <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>15</integer></dict>
   <key>StandardOutPath</key><string>/Users/YOU/edgewatch/data/daily.log</string>

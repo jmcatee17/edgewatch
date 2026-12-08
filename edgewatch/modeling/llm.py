@@ -21,7 +21,7 @@ Choices made before looking at validation, mirroring the encoder:
 * Checkpoint choice on the DEV slice (last `dev_months` of training), never on validation.
 * Prior correction of the log-odds, so probabilities reflect the real base rate.
 
-Training runs `mlx_lm lora` in a subprocess (its own process, so the training
+Training runs `mlx_lm lora` in its own process (mlx_train.py, so the training
 memory is released afterwards); scoring loads the base model + best adapter.
 Install with `pip install -e ".[llm]"`.
 """
@@ -30,10 +30,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -43,15 +40,12 @@ import pandas as pd
 from ..config import ROOT, settings
 from .data import fit_dev_split, prior_shift, sampling_probs
 from .metrics import average_precision
+from .mlx_train import NO_MPI, run_lora
 from .text import build_text
 
 log = logging.getLogger(__name__)
 
-# MLX tries to load an MPI library for multi-machine training. Anaconda ships MPICH,
-# which MLX rejects ("MLX requires Open MPI but this is MPICH") and the run dies.
-# We never train across machines, so point MLX at a library name that doesn't
-# exist: it then runs single-process, as on any Mac without MPI installed.
-NO_MPI = "edgewatch-no-mpi"
+# MLX would load an MPI library (Anaconda's MPICH makes it abort): see mlx_train.NO_MPI.
 os.environ.setdefault("MLX_MPI_LIBNAME", NO_MPI)
 
 DEFAULT_LLM = "mlx-community/Llama-3.2-3B-Instruct-4bit"
@@ -135,27 +129,63 @@ class LLMModel:
 
     # ------------------------------------------------------------------ training
 
-    def _train_subprocess(self, config_path: Path) -> None:
-        cmd = [sys.executable, "-m", "mlx_lm", "lora", "-c", str(config_path)]
-        env = {**os.environ, "MLX_MPI_LIBNAME": os.environ.get("MLX_MPI_LIBNAME", NO_MPI),
-               "PYTHONUNBUFFERED": "1"}
-        log_path = config_path.parent / "training.log"
-        log.info("running: %s  (full output: %s)", " ".join(cmd), log_path)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                bufsize=1, env=env)
-        tail: list[str] = []
-        with open(log_path, "w") as f:
-            for line in proc.stdout:
-                f.write(line)
-                line = line.rstrip()
-                tail = (tail + [line])[-60:]
-                if re.search(r"Iter \d+|Trainable parameters|Loading|Saved", line):
-                    log.info("mlx: %s", line)
-        if proc.wait() != 0:
-            # Lead with the lines that explain the failure, not just the last few.
-            key = [l for l in tail if re.search(r"Error|error:|Traceback|raise |Exception|Killed|memory", l)]
-            raise RuntimeError(f"mlx_lm lora failed (exit {proc.returncode}); full log: {log_path}\n"
-                               + "\n".join((key[-15:] + ["..."] if key else []) + tail[-20:]))
+    @staticmethod
+    def _train_subprocess(config_path: Path) -> None:
+        run_lora(config_path)
+
+    def _checkpoints(self, fit_df: pd.DataFrame, dev_df: pd.DataFrame) -> Path:
+        """Train (or, with `reuse`, find an earlier run's) LoRA checkpoints; returns their folder."""
+        if self.reuse:
+            # Same seed and data -> same fit/dev split and prior shift as the original run.
+            self.work_dir = self.reuse
+            adapter_dir = self.work_dir / "adapters"
+            if not adapter_dir.is_dir():
+                raise RuntimeError(f"no adapters/ folder in {self.work_dir}")
+            log.info("reusing checkpoints in %s (no training)", adapter_dir)
+            return adapter_dir
+        self.work_dir = self.out_dir / f"{self.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+        data_dir, adapter_dir = self.work_dir / "data", self.work_dir / "adapters"
+        self._write_data(fit_df, dev_df, data_dir)
+        config_path = self.work_dir / "lora_config.json"   # JSON is valid YAML, which mlx-lm reads
+        config_path.write_text(json.dumps(self._config(data_dir, adapter_dir), indent=2))
+        self._train_subprocess(config_path)
+        return adapter_dir
+
+    def _dev_eval(self, dev_df: pd.DataFrame) -> pd.DataFrame:
+        """Checkpoint choice on the dev slice: all exploited dev CVEs + sampled others."""
+        rng = np.random.default_rng(self.seed)
+        neg = dev_df[dev_df.label == 0]
+        return pd.concat([dev_df[dev_df.label == 1],
+                          neg.iloc[rng.choice(len(neg), min(self.dev_negatives, len(neg)), replace=False)]])
+
+    def _iter_of(self, ck: Path) -> int:
+        return int(ck.name.split("_")[0]) if ck.name[0].isdigit() else self.iters
+
+    def _grade(self, adapter_dir: Path, ck: Path, dev_eval: pd.DataFrame) -> float | None:
+        """Dev average precision of one checkpoint; None when training had diverged (NaN)."""
+        it = self._iter_of(ck)
+        self._use_adapter(adapter_dir, ck)
+        odds = self._log_odds(dev_eval)
+        if not np.isfinite(odds).all():
+            log.warning("checkpoint iter %d: scores are NaN (training diverged) - skipped", it)
+            self.train_log.append({"iter": it, "dev_avg_precision": None, "diverged": True})
+            return None
+        ap = average_precision(odds, dev_eval["label"].to_numpy(float)) or 0.0
+        self.train_log.append({"iter": it, "dev_avg_precision": ap})
+        log.info("checkpoint iter %d: dev average precision %.3f", it, ap)
+        return ap
+
+    def _best_checkpoint(self, adapter_dir: Path, dev_df: pd.DataFrame) -> Path:
+        dev_eval = self._dev_eval(dev_df)
+        ckpts = sorted(adapter_dir.glob("*_adapters.safetensors")) or [adapter_dir / "adapters.safetensors"]
+        best = (-1.0, None)
+        for ck in ckpts:
+            ap = self._grade(adapter_dir, ck, dev_eval)
+            if ap is not None and ap > best[0]:
+                best = (ap, ck)
+        if best[1] is None:
+            raise RuntimeError("every checkpoint diverged (NaN); retry with a lower --lr")
+        return best[1]
 
     def fit(self, train: pd.DataFrame) -> "LLMModel":
         try:
@@ -169,51 +199,14 @@ class LLMModel:
         log.info("llm: %s | fit %d rows (%d exploited), dev %d rows (%d exploited) | %d iters x batch %d",
                  self.base, len(fit_df), int(y.sum()), len(dev_df), int(dev_df.label.sum()),
                  self.iters, self.batch_size)
-
-        if self.reuse:
-            # Same seed and data -> same fit/dev split and prior shift as the original run.
-            self.work_dir = self.reuse
-            adapter_dir = self.work_dir / "adapters"
-            if not adapter_dir.is_dir():
-                raise RuntimeError(f"no adapters/ folder in {self.work_dir}")
-            log.info("reusing checkpoints in %s (no training)", adapter_dir)
-        else:
-            self.work_dir = self.out_dir / f"{self.name}-{time.strftime('%Y%m%d-%H%M%S')}"
-            data_dir, adapter_dir = self.work_dir / "data", self.work_dir / "adapters"
-            self._write_data(fit_df, dev_df, data_dir)
-            config_path = self.work_dir / "lora_config.json"   # JSON is valid YAML, which mlx-lm reads
-            config_path.write_text(json.dumps(self._config(data_dir, adapter_dir), indent=2))
-            self._train_subprocess(config_path)
-
-        # Checkpoint choice on the dev slice: all exploited dev CVEs + sampled others.
-        rng = np.random.default_rng(self.seed)
-        neg = dev_df[dev_df.label == 0]
-        dev_eval = pd.concat([dev_df[dev_df.label == 1],
-                              neg.iloc[rng.choice(len(neg), min(self.dev_negatives, len(neg)), replace=False)]])
-        ckpts = sorted(adapter_dir.glob("*_adapters.safetensors")) or [adapter_dir / "adapters.safetensors"]
-        best = (-1.0, None)
-        for ck in ckpts:
-            it = int(ck.name.split("_")[0]) if ck.name[0].isdigit() else self.iters
-            self._use_adapter(adapter_dir, ck)
-            odds = self._log_odds(dev_eval)
-            if not np.isfinite(odds).all():
-                # Training blew up (loss went to NaN) before this checkpoint: unusable.
-                log.warning("checkpoint iter %d: scores are NaN (training diverged) - skipped", it)
-                self.train_log.append({"iter": it, "dev_avg_precision": None, "diverged": True})
-                continue
-            ap = average_precision(odds, dev_eval["label"].to_numpy(float)) or 0.0
-            self.train_log.append({"iter": it, "dev_avg_precision": ap})
-            log.info("checkpoint iter %d: dev average precision %.3f", it, ap)
-            if ap > best[0]:
-                best = (ap, ck)
-        if best[1] is None:
-            raise RuntimeError("every checkpoint diverged (NaN); retry with a lower --lr")
+        adapter_dir = self._checkpoints(fit_df, dev_df)
+        best = self._best_checkpoint(adapter_dir, dev_df)
         self.best_dir = self.work_dir / "best"
         self.best_dir.mkdir(exist_ok=True)
         shutil.copy(adapter_dir / "adapter_config.json", self.best_dir / "adapter_config.json")
-        shutil.copy(best[1], self.best_dir / "adapters.safetensors")
+        shutil.copy(best, self.best_dir / "adapters.safetensors")
         self._use_adapter(self.best_dir, self.best_dir / "adapters.safetensors")
-        self.params["best_iter"] = int(best[1].name.split("_")[0]) if best[1].name[0].isdigit() else self.iters
+        self.params["best_iter"] = self._iter_of(best)
         self.params["logit_shift"] = self.logit_shift
         self.params["minutes"] = round((time.time() - t0) / 60, 1)
         return self

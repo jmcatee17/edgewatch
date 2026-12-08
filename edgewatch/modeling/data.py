@@ -118,29 +118,33 @@ def _add_siblings(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
     which is all known when the CVE is scored (publication + 1 day). Uses every CVE
     in the database, not just the modeling sample.
     """
+    by_vendor = _vendor_timeline(conn)
+    dates = {k: [x[0] for x in v] for k, v in by_vendor.items()}
+    sibs = [_siblings(by_vendor.get(key, []), dates.get(key, []), cid, pub)
+            for cid, key, pub in zip(df["cve_id"], df["vendor_key"], df["published"])]
+    df["sib_vendor_n"] = [len(s) for s in sibs]
+    df["sib_auth_bypass_n"] = [sum(x[2] for x in s) for s in sibs]
+    df["self_auth_bypass"] = [int(is_auth_bypass(desc, cwes)) for desc, cwes in zip(df["description"], df["cwe_ids"])]
+
+
+def _vendor_timeline(conn: sqlite3.Connection) -> dict[str, list[tuple[date, str, bool]]]:
+    """Every CVE in the database by vendor key, sorted: (published date, id, is auth bypass)."""
     by_vendor: dict[str, list[tuple[date, str, bool]]] = {}
     for cid, pub, ev, vendor, cwes, desc in conn.execute(
             "SELECT cve_id, substr(published, 1, 10), edge_vendor, vendor, cwe_ids, description_current FROM cves"):
         key = norm_key(ev or vendor)
-        if not key:
-            continue
-        by_vendor.setdefault(key, []).append(
-            (date.fromisoformat(pub), cid, is_auth_bypass(desc, json.loads(cwes) if cwes else [])))
+        if key:
+            by_vendor.setdefault(key, []).append(
+                (date.fromisoformat(pub), cid, is_auth_bypass(desc, json.loads(cwes) if cwes else [])))
     for v in by_vendor.values():
         v.sort()
-    dates = {k: [x[0] for x in v] for k, v in by_vendor.items()}
-    n_sib, n_ab, self_ab = [], [], []
-    for cid, key, pub, desc, cwes in zip(df["cve_id"], df["vendor_key"], df["published"], df["description"], df["cwe_ids"]):
-        v, d = by_vendor.get(key, []), dates.get(key, [])
-        lo = bisect.bisect_left(d, pub - timedelta(days=SIBLING_DAYS_BEFORE))
-        hi = bisect.bisect_right(d, pub + timedelta(days=SIBLING_DAYS_AFTER))
-        sib = [x for x in v[lo:hi] if x[1] != cid]
-        n_sib.append(len(sib))
-        n_ab.append(sum(x[2] for x in sib))
-        self_ab.append(int(is_auth_bypass(desc, cwes)))
-    df["sib_vendor_n"] = n_sib
-    df["sib_auth_bypass_n"] = n_ab
-    df["self_auth_bypass"] = self_ab
+    return by_vendor
+
+
+def _siblings(timeline: list, dates: list, cid: str, pub: date) -> list:
+    lo = bisect.bisect_left(dates, pub - timedelta(days=SIBLING_DAYS_BEFORE))
+    hi = bisect.bisect_right(dates, pub + timedelta(days=SIBLING_DAYS_AFTER))
+    return [x for x in timeline[lo:hi] if x[1] != cid]
 
 
 def sampling_probs(labels: np.ndarray, weights: np.ndarray, pos_share: float) -> np.ndarray:

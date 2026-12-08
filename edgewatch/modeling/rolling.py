@@ -124,54 +124,68 @@ def _done(conn, fold: str, model: str) -> bool:
     return conn.execute("SELECT 1 FROM rolling_runs WHERE fold = ? AND model = ?", (fold, model)).fetchone() is not None
 
 
+def _pending(models, seeds, folds, redo: bool) -> tuple[list, int]:
+    """(fold, model) pairs still to run, and how many pairs there are in all."""
+    all_folds = [f for f in default_folds() if not folds or f.name in folds]
+    members = _members(list(models), list(seeds))
+    with connect(readonly=True) as conn:
+        todo = [(f, m) for f in all_folds for m in members if redo or not _done(conn, f.name, m)]
+    return todo, len(all_folds) * len(members)
+
+
+def _store_fold_run(fold: Fold, name: str, model, params: dict, train: pd.DataFrame,
+                    graded: pd.DataFrame, scores: np.ndarray) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM rolling_predictions WHERE fold = ? AND model = ?", (fold.name, name))
+        conn.execute("DELETE FROM rolling_runs WHERE fold = ? AND model = ?", (fold.name, name))
+        conn.execute("INSERT INTO rolling_runs VALUES (?,?,?,?,?,?,?)",
+                     (fold.name, name, getattr(model, "family", "baseline"), utcnow(),
+                      json.dumps(params, default=str), int(len(train)), int(train.label.sum())))
+        conn.executemany("INSERT INTO rolling_predictions VALUES (?,?,?,?)",
+                         [(fold.name, name, c, None if not np.isfinite(s) else float(s))
+                          for c, s in zip(graded["cve_id"], scores)])
+
+
+def _release_memory() -> None:
+    gc.collect()
+    try:   # give MPS memory back between encoder runs
+        import torch
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _run_fold(fold: Fold, name: str, df: pd.DataFrame, encoder_factory, step: str) -> None:
+    """Train one model on one fold's training rows, score its graded rows, store both."""
+    train, graded = fold_frames(df, fold)
+    log.info("%s %s on %s: train %d rows (%d exploited) published before %s; grade %d core (%d exploited)",
+             step, name, fold.name, len(train), int(train.label.sum()), fold.train_before,
+             len(graded), int(graded.label.sum()))
+    model = _make(name, encoder_factory)
+    t0 = time.time()
+    model.fit(train)
+    fit_s = time.time() - t0
+    t1 = time.time()
+    scores = np.asarray(model.score(graded), float)
+    params = {**getattr(model, "params", {}), "fit_seconds": round(fit_s, 1),
+              "score_seconds": round(time.time() - t1, 2), "scored_rows": int(len(graded))}
+    _store_fold_run(fold, name, model, params, train, graded, scores)
+    del model
+    _release_memory()
+
+
 def run_rolling(models: list[str] = ("cvss", "epss", "tabular", "encoder"), seeds: list[int] = (0, 1),
                 folds: list[str] | None = None, redo: bool = False, df: pd.DataFrame | None = None,
                 encoder_factory=None) -> dict:
     """Train and score every (fold, model) not stored yet, then rebuild the report."""
-    if df is None:
-        with connect(readonly=True) as conn:
-            df = load_frame(conn, splits=("train", "val"))
-    all_folds = [f for f in default_folds() if not folds or f.name in folds]
-    todo = []
-    with connect(readonly=True) as conn:
-        for f in all_folds:
-            for m in _members(list(models), list(seeds)):
-                if redo or not _done(conn, f.name, m):
-                    todo.append((f, m))
-    log.info("rolling: %d fold/model pairs to run (%d already stored)",
-             len(todo), len(all_folds) * len(_members(list(models), list(seeds))) - len(todo))
+    df = _train_val_frame() if df is None else df
+    todo, total = _pending(models, seeds, folds, redo)
+    log.info("rolling: %d fold/model pairs to run (%d already stored)", len(todo), total - len(todo))
     t_start = time.time()
     for i, (fold, name) in enumerate(todo, 1):
-        train, graded = fold_frames(df, fold)
-        log.info("[%d/%d] %s on %s: train %d rows (%d exploited) published before %s; grade %d core (%d exploited)",
-                 i, len(todo), name, fold.name, len(train), int(train.label.sum()), fold.train_before,
-                 len(graded), int(graded.label.sum()))
-        model = _make(name, encoder_factory)
         t0 = time.time()
-        model.fit(train)
-        fit_s = time.time() - t0
-        t1 = time.time()
-        scores = np.asarray(model.score(graded), float)
-        score_s = time.time() - t1
-        params = {**getattr(model, "params", {}), "fit_seconds": round(fit_s, 1),
-                  "score_seconds": round(score_s, 2), "scored_rows": int(len(graded))}
-        with connect() as conn:
-            conn.execute("DELETE FROM rolling_predictions WHERE fold = ? AND model = ?", (fold.name, name))
-            conn.execute("DELETE FROM rolling_runs WHERE fold = ? AND model = ?", (fold.name, name))
-            conn.execute("INSERT INTO rolling_runs VALUES (?,?,?,?,?,?,?)",
-                         (fold.name, name, getattr(model, "family", "baseline"), utcnow(),
-                          json.dumps(params, default=str), int(len(train)), int(train.label.sum())))
-            conn.executemany("INSERT INTO rolling_predictions VALUES (?,?,?,?)",
-                             [(fold.name, name, c, None if not np.isfinite(s) else float(s))
-                              for c, s in zip(graded["cve_id"], scores)])
-        del model
-        gc.collect()
-        try:   # give MPS memory back between encoder runs
-            import torch
-            if torch.backends.mps.is_available():
-                torch.mps.empty_cache()
-        except Exception:
-            pass
+        _run_fold(fold, name, df, encoder_factory, f"[{i}/{len(todo)}]")
         left = (time.time() - t_start) / i * (len(todo) - i)
         log.info("[%d/%d] %s on %s done in %.1f min (about %.0f min left)",
                  i, len(todo), name, fold.name, (time.time() - t0) / 60, left / 60)
@@ -225,51 +239,37 @@ def _pooled(frames: list[pd.DataFrame], cols: list[dict], names: list[str]) -> d
     return out
 
 
-def build_report(df: pd.DataFrame | None = None) -> dict:
-    """Per-fold and pooled metrics for every stored model and combination."""
-    if df is None:
-        with connect(readonly=True) as conn:
-            df = load_frame(conn, splits=("train", "val"))
-    with connect(readonly=True) as conn:
-        stored = {f.name: _stored(conn, f.name) for f in default_folds()}
-        runs = conn.execute("SELECT fold, model, params, train_rows, train_positives FROM rolling_runs").fetchall()
-    folds = [f for f in default_folds() if stored[f.name]]
-    if not folds:
-        return {"folds": [], "models": {}}
-    # Only models (and encoder seeds) present in EVERY fold, so pooled numbers compare like with like.
-    common = set.intersection(*(set(stored[f.name]) for f in folds))
-    seeds = sorted(m for m in common if m.startswith("encoder-s"))
-    base = [m for m in BASELINE_NAMES + LEARNED_TABULAR if m in common] + seeds
+def _fold_summary(f: Fold, graded: pd.DataFrame) -> dict:
+    src = graded["snapshot_source"] if "snapshot_source" in graded else pd.Series(dtype=str)
+    has_src = bool(len(src))
+    return {
+        "name": f.name, "start": f.start.isoformat(), "end": f.end.isoformat(),
+        "train_before": f.train_before.isoformat(), "n": int(len(graded)),
+        "positives": int(graded["label"].sum()),
+        "day_one_share": round(float((src == "nvd_history").mean()), 3) if has_src else None,
+        "cna_share": round(float(src.isin(["cna_record", "nvd_history_cna_desc"]).mean()), 3) if has_src else None,
+        "epss_share": round(float(graded["epss"].notna().mean()), 3) if "epss" in graded else None,
+    }
 
-    fold_info, frames, cols = [], [], []
-    for f in folds:
-        _, graded = fold_frames(df, f)
-        got = stored[f.name]
-        c = {m: np.array([np.nan if got[m].get(x) is None else got[m][x] for x in graded["cve_id"]], float)
-             for m in base}
-        c = _combo_scores(c, seeds)
-        src = graded["snapshot_source"] if "snapshot_source" in graded else pd.Series(dtype=str)
-        fold_info.append({
-            "name": f.name, "start": f.start.isoformat(), "end": f.end.isoformat(),
-            "train_before": f.train_before.isoformat(), "n": int(len(graded)),
-            "positives": int(graded["label"].sum()),
-            "day_one_share": round(float((src == "nvd_history").mean()), 3) if len(src) else None,
-            "cna_share": round(float(src.isin(["cna_record", "nvd_history_cna_desc"]).mean()), 3) if len(src) else None,
-            "epss_share": round(float(graded["epss"].notna().mean()), 3) if "epss" in graded else None,
-        })
-        frames.append(graded)
-        cols.append(c)
-    names = list(cols[0])
+
+def _fold_scores(got: dict, graded: pd.DataFrame, base: list[str], seeds: list[str]) -> dict[str, np.ndarray]:
+    """Stored scores aligned to the graded rows (NaN where missing), plus the combinations."""
+    c = {m: np.array([np.nan if got[m].get(x) is None else got[m][x] for x in graded["cve_id"]], float)
+         for m in base}
+    return _combo_scores(c, seeds)
+
+
+def _per_fold(fold_info: list[dict], frames: list, cols: list, names: list[str]) -> dict:
     by_fold = {n: {} for n in names}
     for f, g, c in zip(fold_info, frames, cols):
         for n in names:
             s = np.where(np.isfinite(c[n]), c[n], -np.inf)
-            m = evaluate(g, s, probabilistic=False, with_ci=False)
-            by_fold[n][f["name"]] = {k: (m or {}).get(k) for k in ("recall_at_10pct", "avg_precision", "positives")}
-    pooled = _pooled(frames, cols, names)
-    day_one = [i for i, f in enumerate(fold_info) if (f["day_one_share"] or 0) >= DAY_ONE_SHARE]
-    pooled_d1 = _pooled([frames[i] for i in day_one], [cols[i] for i in day_one], names) if day_one else {}
+            m = evaluate(g, s, probabilistic=False, with_ci=False) or {}
+            by_fold[n][f["name"]] = {k: m.get(k) for k in ("recall_at_10pct", "avg_precision", "positives")}
+    return by_fold
 
+
+def _timing(runs) -> dict[str, dict]:
     timing: dict[str, dict] = {}
     for r in runs:
         p = json.loads(r["params"] or "{}")
@@ -277,21 +277,77 @@ def build_report(df: pd.DataFrame | None = None) -> dict:
         t["fit_minutes"] += (p.get("fit_seconds") or 0) / 60
         t["score_seconds"] += p.get("score_seconds") or 0
         t["scored_rows"] += p.get("scored_rows") or 0
+    return timing
 
-    models = {}
-    for n in names:
-        family = ("baseline" if n in BASELINE_NAMES else "tabular" if n in LEARNED_TABULAR
-                  else "encoder" if n.startswith("encoder-s") else "ensemble")
-        members = (seeds if n == "encoder-ens" else COMBOS.get(n))
-        models[n] = {"family": family, "members": members,
-                     "pooled": pooled[n]["metrics"], "vs_epss": pooled[n]["vs_epss"],
-                     "pooled_day_one": (pooled_d1.get(n) or {}).get("metrics"),
-                     "vs_epss_day_one": (pooled_d1.get(n) or {}).get("vs_epss"),
-                     "by_fold": by_fold[n],
-                     "folds_beating_epss": int(sum(
-                         (by_fold[n][f["name"]]["recall_at_10pct"] or 0) > (by_fold["epss"][f["name"]]["recall_at_10pct"] or 0)
-                         for f in fold_info)) if "epss" in by_fold and n != "epss" else None,
-                     "timing": timing.get(n)}
+
+def _family(n: str) -> str:
+    if n in BASELINE_NAMES:
+        return "baseline"
+    if n in LEARNED_TABULAR:
+        return "tabular"
+    return "encoder" if n.startswith("encoder-s") else "ensemble"
+
+
+def _folds_beating_epss(by_fold: dict, n: str, fold_info: list[dict]) -> int | None:
+    if "epss" not in by_fold or n == "epss":
+        return None
+    recall = lambda m, f: by_fold[m][f["name"]]["recall_at_10pct"] or 0   # noqa: E731
+    return int(sum(recall(n, f) > recall("epss", f) for f in fold_info))
+
+
+def _model_entry(n: str, seeds, pooled: dict, pooled_d1: dict, by_fold: dict, fold_info, timing) -> dict:
+    d1 = pooled_d1.get(n) or {}
+    return {"family": _family(n), "members": seeds if n == "encoder-ens" else COMBOS.get(n),
+            "pooled": pooled[n]["metrics"], "vs_epss": pooled[n]["vs_epss"],
+            "pooled_day_one": d1.get("metrics"), "vs_epss_day_one": d1.get("vs_epss"),
+            "by_fold": by_fold[n], "folds_beating_epss": _folds_beating_epss(by_fold, n, fold_info),
+            "timing": timing.get(n)}
+
+
+def _stored_folds():
+    """(stored scores by fold, folds with any stored scores, rolling_runs rows)."""
+    with connect(readonly=True) as conn:
+        stored = {f.name: _stored(conn, f.name) for f in default_folds()}
+        runs = conn.execute("SELECT fold, model, params, train_rows, train_positives FROM rolling_runs").fetchall()
+    return stored, [f for f in default_folds() if stored[f.name]], runs
+
+
+def _common_models(stored: dict, folds: list[Fold]) -> tuple[list[str], list[str]]:
+    """(encoder seeds, base models): only those present in EVERY fold, so pooled numbers
+    compare like with like."""
+    common = set.intersection(*(set(stored[f.name]) for f in folds))
+    seeds = sorted(m for m in common if m.startswith("encoder-s"))
+    return seeds, [m for m in BASELINE_NAMES + LEARNED_TABULAR if m in common] + seeds
+
+
+def _day_one_pooled(fold_info: list[dict], frames: list, cols: list, names: list[str]) -> tuple[list[int], dict]:
+    day_one = [i for i, f in enumerate(fold_info) if (f["day_one_share"] or 0) >= DAY_ONE_SHARE]
+    if not day_one:
+        return day_one, {}
+    return day_one, _pooled([frames[i] for i in day_one], [cols[i] for i in day_one], names)
+
+
+def _train_val_frame() -> pd.DataFrame:
+    with connect(readonly=True) as conn:
+        return load_frame(conn, splits=("train", "val"))
+
+
+def build_report(df: pd.DataFrame | None = None) -> dict:
+    """Per-fold and pooled metrics for every stored model and combination."""
+    df = _train_val_frame() if df is None else df
+    stored, folds, runs = _stored_folds()
+    if not folds:
+        return {"folds": [], "models": {}}
+    seeds, base = _common_models(stored, folds)
+    frames = [fold_frames(df, f)[1] for f in folds]
+    fold_info = [_fold_summary(f, g) for f, g in zip(folds, frames)]
+    cols = [_fold_scores(stored[f.name], g, base, seeds) for f, g in zip(folds, frames)]
+    names = list(cols[0])
+    by_fold = _per_fold(fold_info, frames, cols, names)
+    pooled = _pooled(frames, cols, names)
+    day_one, pooled_d1 = _day_one_pooled(fold_info, frames, cols, names)
+    timing = _timing(runs)
+    models = {n: _model_entry(n, seeds, pooled, pooled_d1, by_fold, fold_info, timing) for n in names}
     report = {"created_at": utcnow(), "window": settings.primary_window, "folds": fold_info,
               "seeds": seeds, "day_one_folds": [fold_info[i]["name"] for i in day_one], "models": models}
     with connect() as conn:

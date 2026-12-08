@@ -1,6 +1,7 @@
 """FastAPI app: JSON API under /api, server-rendered pages at /.
 
-The web app only reads. The pipeline writes; SQLite WAL lets both run at once.
+The web app only reads, except for problem reports (POST /api/feedback), brief reviews
+(PUT /api/review/{cve_id}, written to the review CSV) and Ask EdgeWatch's chat log. The pipeline writes; SQLite WAL lets both run at once.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import queries
 from ..config import settings
@@ -239,9 +240,50 @@ def api_scorecard(conn=Depends(db)):
 
 @app.get("/api/health/detail", tags=["system"])
 def api_health_detail(conn=Depends(db)):
-    """Pipeline jobs, data freshness, live coverage and integrity checks."""
-    from .. import production
-    return production.health(conn)
+    """Pipeline jobs, data freshness, live coverage, drift and integrity checks, model change log."""
+    from .. import health
+    return health.health(conn)
+
+
+class Report(BaseModel):
+    kind: Literal["brief", "answer", "score", "other"]
+    note: str = Field(min_length=5, max_length=2000)
+    cve_id: str | None = Field(None, max_length=40)
+
+
+@app.post("/api/feedback", tags=["system"], status_code=201)
+def api_feedback(report: Report):
+    """Report a wrong brief, chat answer or score; listed on System health until resolved."""
+    from .. import feedback
+    with connect() as conn:
+        return {"id": feedback.add(conn, report.kind, report.note, report.cve_id)}
+
+
+class Verdict(BaseModel):
+    accurate: Literal["y", "n", ""]
+    useful: int | None = Field(None, ge=1, le=5)
+    notes: str = Field("", max_length=2000)
+
+
+@app.get("/api/review", tags=["system"])
+def api_review():
+    """The brief spot-check sheet: each brief with its day-one facts, hindsight kept apart,
+    the review so far, and a summary (accuracy with a 90% range, usefulness)."""
+    from .. import review
+    return review.sheet(settings.review_sheet)
+
+
+@app.put("/api/review/{cve_id}", tags=["system"])
+def api_review_save(cve_id: str, verdict: Verdict):
+    """Record one human verdict in the sheet's REVIEW_ columns; returns the new summary."""
+    from .. import review
+    if not settings.review_sheet.exists():
+        raise HTTPException(404, "no review sheet: run edgewatch explain --review first")
+    try:
+        review.record(settings.review_sheet, cve_id, verdict.accurate, verdict.useful, verdict.notes)
+    except KeyError:
+        raise HTTPException(404, f"{cve_id} is not in the review sheet")
+    return review.summary(review.load(settings.review_sheet)[1])
 
 
 # ------------------------------------------------------------ pages
@@ -251,6 +293,8 @@ NAV = [
     ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
     ("health", "System health", None),
+    ("review", "Brief review", None),
+    ("ask", "Ask EdgeWatch", None),
 ]
 
 
@@ -291,6 +335,98 @@ def health_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "health.html", {
         "nav": NAV, "active": "health",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/review", response_class=HTMLResponse, include_in_schema=False)
+def review_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "review.html", {
+        "nav": NAV, "active": "review", "sheet": settings.review_sheet.name,
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+# ------------------------------------------------------------ Ask EdgeWatch (Part 2)
+
+@app.get("/api/cve/{cve_id}", tags=["production"])
+def api_cve(cve_id: str):
+    """Everything EdgeWatch knows about one CVE (the chat agent's get_cve tool)."""
+    from ..chat import tools
+    out = tools.get_cve(cve_id)
+    if not out.get("found"):
+        raise HTTPException(404, out.get("note", "not found"))
+    return out
+
+
+@app.get("/api/rag/chunk/{chunk_id:path}", tags=["chat"])
+def api_chunk(chunk_id: str):
+    """One indexed passage, as cited by Ask EdgeWatch."""
+    from ..chat import rag
+    c = rag.chunk(chunk_id)
+    if not c:
+        raise HTTPException(404, "passage not found")
+    return c
+
+
+@app.get("/api/chat/status", tags=["chat"])
+def api_chat_status(conn=Depends(db)):
+    """Is the chat assistant usable here (key, packages, index), and today's spend."""
+    import importlib.util
+    import json as _json
+    import os
+    from ..db import get_state
+    pk = {m: importlib.util.find_spec(m) is not None for m in ("agents", "chatkit", "sentence_transformers")}
+    idx = _json.loads(get_state(conn, "rag_index") or "null")
+    spent = conn.execute("SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM chat_turns "
+                         "WHERE substr(created_at, 1, 10) = ?", (date.today().isoformat(),)).fetchone()
+    return {"api_key": bool(os.environ.get("OPENAI_API_KEY")), "packages": pk, "index": idx,
+            "model": settings.chat_model, "escalation_model": settings.chat_model_escalation,
+            "today": {"turns": spent[1], "cost_usd": round(spent[0], 4), "cap_usd": settings.chat_daily_usd_cap}}
+
+
+@app.post("/chatkit", include_in_schema=False)
+async def chatkit_endpoint(request: Request):
+    from fastapi.responses import Response, StreamingResponse
+    try:
+        from chatkit.server import StreamingResult
+        from ..chat.server import server
+    except ImportError:
+        raise HTTPException(503, "chat extras not installed: pip install -e '.[chat]'")
+    result = await server().process(await request.body(), {"base": str(request.base_url).rstrip("/")})
+    if isinstance(result, StreamingResult):
+        return StreamingResponse(result, media_type="text/event-stream")
+    return Response(content=result.json, media_type="application/json")
+
+
+@app.get("/ask", response_class=HTMLResponse, include_in_schema=False)
+def ask_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "ask.html", {
+        "nav": NAV, "active": "ask", "model": settings.chat_model,
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/cve/{cve_id}", response_class=HTMLResponse, include_in_schema=False)
+def cve_page(request: Request, cve_id: str, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "cve.html", {
+        "nav": NAV, "active": None, "cve_id": cve_id.upper(),
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/rag/chunk/{chunk_id:path}", response_class=HTMLResponse, include_in_schema=False)
+def chunk_page(request: Request, chunk_id: str, conn=Depends(db)):
+    from ..chat import rag
+    c = rag.chunk(chunk_id)
+    if not c:
+        raise HTTPException(404, "passage not found")
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "chunk.html", {
+        "nav": NAV, "active": None, "c": c,
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

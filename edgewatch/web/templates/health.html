@@ -22,6 +22,14 @@
     <div class="panel-head"><h2>Pipeline jobs</h2><span class="hint">latest run of each job</span></div>
     <div class="panel-body flush scroll" id="h-jobs"></div>
   </section>
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Model changes</h2><span class="hint">every freeze and promotion: who and why (append-only)</span></div>
+    <div class="panel-body flush scroll" id="h-changes"></div>
+  </section>
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Problem reports</h2><span class="hint">open reports of a wrong brief, answer or score · resolve with <code>edgewatch feedback --resolve ID --note "..."</code></span></div>
+    <div class="panel-body flush scroll" id="h-reports"></div>
+  </section>
 </div>
-<script src="/static/health.js"></script>
+<script type="module" src="/static/health.js"></script>
 {% endblock %}

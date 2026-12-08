@@ -1,0 +1,8 @@
+# Topos (https://github.com/Krv-Labs/topos) project settings. See CLAUDE.md for the workflow.
+
+# Acknowledged dangerous calls. Each one is disclosed in every report and keeps its
+# file below the top grade; add one only for a call that is intentional and safe.
+[[secure.allow]]
+pattern = "subprocess.Popen"
+scope = "edgewatch/modeling/mlx_train.py"
+reason = "Runs `python -m mlx_lm lora -c <config we wrote>` in its own process so the GBs of training memory are released afterwards. Fixed argv list, no shell, no outside input."
