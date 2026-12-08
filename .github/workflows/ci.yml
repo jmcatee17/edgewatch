@@ -41,6 +41,10 @@ jobs:
           ruff check edgewatch tests .github
 
       - name: Install Topos and GitNexus
+        env:
+          # onnxruntime-node (a GitNexus dependency) otherwise downloads CUDA binaries in its
+          # postinstall; the CPU build is bundled, and that download can fail (HTTP 301).
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           curl -fsSL -o topos "https://github.com/Krv-Labs/topos/releases/download/${TOPOS_VERSION}/topos-linux-amd64"
           echo "${TOPOS_SHA256}  topos" | sha256sum --check
