@@ -110,6 +110,8 @@ def _responsible(sub) -> None:
     fb = sub.add_parser("feedback", help="list open problem reports (wrong brief, answer or score), or resolve one")
     fb.add_argument("--resolve", type=int, metavar="ID", help="mark this report resolved")
     fb.add_argument("--note", help="what was done (needed with --resolve)")
+    sub.add_parser("rai-errors", help="misses and false alarms of the production model, with reasons "
+                                      "(validation and live; for the Responsible AI page)")
     rv = sub.add_parser("review", help="summarise the human review of briefs (filled on the Review page)")
     rv.add_argument("--sheet", metavar="CSV", help="review sheet (default EDGEWATCH_REVIEW_SHEET)")
 
@@ -145,6 +147,19 @@ def _assistant(sub) -> None:
     cj.add_argument("--model", help="judge model (default EDGEWATCH_CHAT_JUDGE_MODEL)")
 
 
+def _intel(sub) -> None:
+    """Part 3: generative intelligence features."""
+    af = sub.add_parser("advisory-fields", help="Part 3: read versions, fixes, workarounds and exploitation "
+                                                "from fetched vendor advisories (quote-checked)")
+    af.add_argument("action", choices=["extract", "report"])
+    af.add_argument("--limit", type=int, help="read at most this many pages")
+    af.add_argument("--concurrency", type=int, default=8)
+    af.add_argument("--model", help="OpenAI model (default EDGEWATCH_CHAT_MODEL)")
+    wk = sub.add_parser("weekly", help="Part 3: write and check the weekly threat summary for edge devices")
+    wk.add_argument("--week", metavar="YYYY-MM-DD", help="any day of the week to summarise (default: last full week)")
+    wk.add_argument("--model", help="OpenAI model (default EDGEWATCH_CHAT_MODEL)")
+
+
 def _other(sub) -> None:
     """Inspection, the daily job, status and the dashboard."""
     tt = sub.add_parser("show-text", help="print the text the models read for a few CVEs")
@@ -161,6 +176,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="edgewatch", description="Edge-device exploitation early warning")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for group in (_data, _models, _lifecycle, _responsible, _assistant, _other):
+    for group in (_data, _models, _lifecycle, _responsible, _assistant, _intel, _other):
         group(sub)
     return p

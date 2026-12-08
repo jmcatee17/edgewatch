@@ -147,6 +147,7 @@ edgewatch/
 │   ├── feedback.py              problem reports (wrong brief, answer or score)
 │   ├── retention.py             deletes chat history after EDGEWATCH_CHAT_RETENTION_DAYS
 │   ├── review.py                human review of briefs: fills the spot-check sheet, summarises it
+│   ├── rai.py                   the Responsible AI page: every stored check in one place
 │   ├── sources/
 │   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
 │   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
@@ -171,14 +172,19 @@ edgewatch/
 │   │   ├── finaltest.py         the one-time test-split scoring
 │   │   ├── promotion.py         promotion rule and documented exceptions
 │   │   ├── explain.py           briefs: fact sheet, prompt, automatic checks
-│   │   └── fairness.py          subgroup recall and calibration (Responsible AI)
+│   │   ├── fairness.py          subgroup recall and calibration (Responsible AI)
+│   │   └── errors.py            misses and false alarms with reason classes (Responsible AI page)
+│   ├── intel/                   Part 3: llm.py (one structured call), advisory_fields.py +
+│   │                            advisories.py (quote-checked advisory reading), weekly_facts.py +
+│   │                            weekly.py (the weekly summary), jobs.py (their daily steps)
 │   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, judge, agent, server,
 │   │                            evalset (accuracy questions), redteam (adversarial questions),
 │   │                            misread + judgeset (the misreading set for the judge),
 │   │                            judge_redteam (can planted text fool the judge?)
 │   └── web/
 │       ├── app.py               FastAPI app: JSON API + server-rendered pages
-│       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance)
+│       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance,
+│       │                        weekly, review, responsible)
 │       └── static/              app.css, common.js (shared ES-module helpers), one module per page
 └── tests/                       pytest; helpers.py holds the shared fixtures
 ```
@@ -1063,6 +1069,8 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
 | `test_review.py` | A verdict changes only the REVIEW_ columns and is saved atomically; bad values and unknown CVEs are refused; summary split by automatic flags; hindsight kept apart; API and CLI |
+| `test_intel.py` | Advisory quotes: exact and near matches, versions must be in the quote, dropped fields reported; extraction stored and reported with a fake model; non-advisory pages hidden; weekly facts (KEV entries with the model's day-one view, trending vendors); write, check, one rewrite, store; the daily steps need a key and survive a failing step |
+| `test_rai.py` | Error analysis: top-10% flags and ranks, the reason is the feature that pulled hardest, misses, false alarms (KEV later, vendor-reported exploitation), summary; the page data from stored reports; pages and APIs |
 | `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
 | `test_judge.py` | Each planted misreading changes one fact and still passes the regexes; judge modes (off, after, before); the after-answer note and its limits; a failing judge never breaks a turn; misreading-set and judge red-team scoring |
 | `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them; multi-turn setup turns run first with real answers as history, and a leak in any turn fails |
@@ -1345,3 +1353,92 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
      to report a wrong brief or answer, and what happens next.
   7. **Write-up.** A responsible-AI section in the final write-up, summarising
      items 1-6 and the remaining limitations.
+- **Part 3: generative intelligence features** (added 2026-12-08). Two features that put
+  the language models to work on threat intelligence, under the same rules as Part 2:
+  - grounded in EdgeWatch's own data;
+  - checked automatically, including by the judge model;
+  - measured before they are trusted;
+  - no held-out or test data used to tune them.
+
+  1. **Structured advisory reading.** An LLM reads each fetched vendor advisory and
+     extracts:
+     - affected and fixed versions;
+     - workarounds or mitigations;
+     - whether the vendor reports exploitation;
+     - whether a fix is available yet.
+
+     Rules:
+     - **Evidence for every field.** Each field must come with a short quote from the
+       page, and the quote is checked against the page text. A field whose quote does not
+       appear is dropped, not shown.
+     - **Measure before trusting.** The quote-check pass rate and a spot-check of the
+       extracted values are reported.
+     - **Where the fields are used.** Ask EdgeWatch's `get_cve`, the CVE page and the
+       brief fact sheet, always labelled with the fetch date.
+     - **Hindsight safety.** Advisory pages are edited after publication, so a page fetched
+       weeks later is hindsight and must never feed the ranking models. The daily job
+       starts fetching advisories for new live CVEs, so dated day-one copies accumulate.
+     - **Ranking use is deferred.** Advisory fields are considered as a ranking feature
+       only once there are enough copies fetched within 7 days of publication. Even then,
+       they are trained and evaluated only on those copies, through the normal rolling
+       evaluation and the pre-registered promotion rule.
+  2. **Weekly threat summary.** "What changed this week for edge devices", written by the
+     chat model from a fixed set of facts that EdgeWatch computes itself:
+     - new KEV entries for edge devices;
+     - vendors trending (new CVEs and KEV entries against the previous four weeks);
+     - what the production model flagged;
+     - which flagged CVEs KEV has since listed;
+     - which KEV additions the model missed.
+
+     Rules:
+     - **Checks.** The text runs through the same grounding checks and the judge before it
+       is shown. A failed check gets one rewrite; anything still unsupported is marked.
+     - **Delivery.** Stored per week, shown in the dashboard, and produced by
+       `edgewatch weekly` (and by the daily job once a week has ended).
+
+  3. **Responsible AI tab.** A dashboard page that makes the model's mistakes visible:
+     - **Examples of false positives:** flagged CVEs that KEV never listed. Where hindsight
+       allows it, a note on whether exploitation was reported elsewhere, since KEV is a
+       lower bound.
+     - **Examples of false negatives:** exploited CVEs the model ranked outside its top 10%.
+     - **How each KEV entry was missed:** for every exploited core CVE the model did not
+       flag, its rank, the features that pulled the score down, and a reason class (no EPSS
+       at publication, vendor with little KEV history, generic description, published in a
+       large bundle, and so on), with counts per class.
+     - **How the models could change in response:** the features or data each miss class
+       points to, and how such a change would have to go through the rolling evaluation
+       and the pre-registered promotion rule. Nothing is retrained to chase these examples.
+     - **The rest of the Responsible AI evidence in one place:**
+       - fairness gaps;
+       - calibration;
+       - drift;
+       - the human review of briefs;
+       - chat red-team and judge results;
+       - the model change log;
+       - open problem reports.
+
+     Rules:
+     - **Data split.** Validation and live data only. The test split stays as reported
+       (scored once).
+
+  *Status (2026-12-08):* all three built.
+  - **Advisory reading** (`intel/advisory_fields.py`, `intel/advisories.py`,
+    `edgewatch advisory-fields extract|report`): every field carries a quote, checked
+    against the page ("exact", or "near": the quote's words in order within a short span),
+    and version numbers must appear in their quote. Shown in `get_cve` (`vendor_advisories`,
+    with the fetch date) and on the CVE page. Full run over 2,120 fetched pages (2,011 were
+    advisories), $1.71: affected versions 10,582/10,815 kept (98%), fixed versions
+    7,550/7,600, workarounds 1,909/1,937, exploitation 1,047/1,047, fix status 1,953/1,986.
+    110 advisories report exploitation; 22 say no fix yet. The daily job (`intel/jobs.py`) now fetches up to 60 new advisory pages
+    a day, live CVEs first, and reads them, so dated day-one copies build up. Not a ranking
+    feature, and not yet in the brief fact sheet (that needs a new brief prompt version).
+  - **Weekly summary** (`intel/weekly_facts.py`, `intel/weekly.py`, `edgewatch weekly`,
+    `/weekly`): facts computed by SQL, text by the chat model, then the grounding regexes and
+    the judge on the facts, with one rewrite. 2026-W46 (3 new edge KEV entries, 2 flagged on
+    day one): the first draft failed one check (a "90%" not in the facts), the rewrite
+    passed 23 judged claims; $0.002.
+  - **Responsible AI page** (`modeling/errors.py`, `rai.py`, `edgewatch rai-errors`,
+    `/responsible`): misses and false alarms on validation and live data with reason
+    classes, then fairness, calibration, monitoring, the change log, the brief review and the
+    language-model checks. Live (481 closed core CVEs): 13 of 32 exploited CVEs missed,
+    8 of them mainly because the vendor's past-year KEV history was below average.

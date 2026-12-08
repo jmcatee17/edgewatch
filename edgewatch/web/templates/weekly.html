@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Weekly summary · EdgeWatch{% endblock %}
+{% block crumb %}Weekly summary{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Weekly threat summary</h1>
+    <p>What changed for edge devices, written by a language model from the facts on the right and checked against them before it is stored.</p>
+  </div>
+  <label class="rv-help">Week <select id="w-pick" class="wk-pick"></select></label>
+</div>
+<div class="board">
+  <section class="panel span-7">
+    <div class="panel-head"><h2 id="w-title">Summary</h2><span class="hint" id="w-check"></span></div>
+    <div class="panel-body wk-text" id="w-text"><div class="empty-row">Loading…</div></div>
+    <div class="aid-note" id="w-note"></div>
+  </section>
+  <section class="panel span-5">
+    <div class="panel-head"><h2>The facts</h2><span class="hint">computed by EdgeWatch, not the model</span></div>
+    <div class="panel-body flush" id="w-facts"></div>
+  </section>
+</div>
+<script type="module" src="/static/weekly.js"></script>
+{% endblock %}

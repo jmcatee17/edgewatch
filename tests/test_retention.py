@@ -64,7 +64,9 @@ def test_daily_purge_step_uses_the_setting(prod, monkeypatch):  # noqa: F811
 def test_daily_live_runs_scoring_briefs_then_purge(monkeypatch):
     import edgewatch.live_jobs as live_jobs
     calls = []
+    import edgewatch.intel.jobs as intel_jobs
     for name in ("step_score_live", "step_explain_live", "step_purge_chat"):
         monkeypatch.setattr(live_jobs, name, lambda n=name: calls.append(n))
+    monkeypatch.setattr(intel_jobs, "daily_intel", lambda: calls.append("daily_intel"))
     live_jobs.daily_live()
-    assert calls == ["step_score_live", "step_explain_live", "step_purge_chat"]
+    assert calls == ["step_score_live", "step_explain_live", "step_purge_chat", "daily_intel"]

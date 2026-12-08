@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import logging
 
-from .commands import assistant, data, lifecycle, models, operations, responsible
+from .commands import assistant, data, intel, lifecycle, models, operations, responsible
 from .commands.parser import build_parser
 from .changelog import backfill
 from .db import init_db
 
 COMMANDS = {**data.COMMANDS, **models.COMMANDS, **lifecycle.COMMANDS,
-            **operations.COMMANDS, **responsible.COMMANDS, **assistant.COMMANDS}
+            **operations.COMMANDS, **responsible.COMMANDS, **assistant.COMMANDS, **intel.COMMANDS}
 
 # Per-request lines from HTTP clients and model hubs, hidden unless --verbose.
 NOISY = ("httpx", "huggingface_hub", "sentence_transformers", "trafilatura", "openai.agents")

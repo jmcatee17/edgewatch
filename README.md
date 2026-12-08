@@ -25,6 +25,10 @@ Built so far:
   - ranking-aid labels, and a dual-use review.
 
   See [docs/RESPONSIBLE_AI.md](docs/RESPONSIBLE_AI.md).
+- **Part 3:** structured, quote-checked reading of vendor advisories (CVE page and Ask
+  EdgeWatch); a weekly threat summary checked by the grounding regexes and the judge
+  (`/weekly`); and a Responsible AI page with the model's misses and false alarms, why each
+  miss was missed, and every other check in one place (`/responsible`).
 
 ## Launch the dashboard
 
@@ -317,6 +321,15 @@ edgewatch chat-judge redteam          # can instructions planted in tool outputs
 edgewatch feedback                    # open problem reports (from "Report a problem" on CVE and Ask pages)
 edgewatch feedback --resolve 3 --note "brief re-written with prompt v4"
 edgewatch review                      # human review of briefs so far (filled on the Review page, /review)
+edgewatch rai-errors                  # misses and false alarms with reasons (the Responsible AI page, /responsible)
+```
+
+Part 3 (needs `OPENAI_API_KEY`; the daily job runs both steps when the key is set):
+
+```bash
+edgewatch advisory-fields extract     # read fetched advisories: versions, workarounds, exploitation, fix (quote-checked)
+edgewatch advisory-fields report      # how many extracted fields kept their quote
+edgewatch weekly                      # write and check last week's summary (--week YYYY-MM-DD for another)
 ```
 
 On the dashboard:
@@ -387,6 +400,8 @@ edgewatch/
   production.py       live scoring, Today's brief, live scorecard
   health.py, monitoring.py, changelog.py, feedback.py   System health and accountability
   review.py           human review of briefs (the Review page fills the spot-check sheet)
+  rai.py              the Responsible AI page (misses, false alarms and every other check)
+  intel/              Part 3: advisory reading, weekly summary, their daily steps
   chat/               Ask EdgeWatch (tools, retrieval, grounding, judge, agent, eval, red team)
   web/app.py          FastAPI: /api/* JSON + pages
   web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)

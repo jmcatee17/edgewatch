@@ -45,6 +45,26 @@ def test_get_cve(chat):
     json.dumps(c)                                 # everything serialisable
 
 
+def test_get_cve_carries_checked_advisory_fields(chat):
+    t = chat["tools"]
+    assert t.get_cve("CVE-2026-9000")["vendor_advisories"] is None
+    rows = [{"value": f"gw 1.{i}", "quote": f"gw 1.{i} is affected " + "x" * 300, "match": "exact"} for i in range(20)]
+    fields = {"is_advisory": True, "affected_versions": rows, "fixed_versions": [], "workarounds": [],
+              "exploitation": {"status": "exploited", "quote": "exploited in the wild", "match": "exact"},
+              "fix": {"status": "not_mentioned", "quote": "", "match": None}}
+    with chat["db"].connect() as conn:
+        conn.execute("INSERT INTO advisories (url, domain, cve_ids, vendor, status, title, text, method, fetched_at) "
+                     "VALUES ('https://acme/a', 'acme', '[\"CVE-2026-9000\"]', 'Acme', 'ok', 'T', 'x', 'http', "
+                     "'2026-07-10T00:00:00+00:00')")
+        conn.execute("INSERT INTO advisory_fields VALUES ('https://acme/a', '2026-07-10T00:00:00+00:00', 'm', 'af2', ?, "
+                     "'{}', 0.001, 'now')", (json.dumps(fields),))
+    adv = t.get_cve("CVE-2026-9000")["vendor_advisories"]
+    (page,) = adv["pages"]
+    expect(page, fetched="2026-07-10", vendor="Acme", exploitation={"status": "exploited", "quote": "exploited in the wild"})
+    assert len(page["affected_versions"]) == t.MAX_ADVISORY_ITEMS and "hindsight" in adv["note"]
+    assert max(len(i["quote"]) for i in page["affected_versions"]) == t.MAX_QUOTE_CHARS
+
+
 def test_search_cves(chat):
     t = chat["tools"]
     s = t.search_cves(vendor="acme", in_kev=True, limit=3)

@@ -15,6 +15,8 @@ guards against it, and the evidence. Figures are as of 2026-12-03 (chat evaluati
 | Silent model changes | Append-only change log: who and why | §6 |
 | No route for "this is wrong" | Report forms, then the triage process below | §6 |
 | What people type leaves the machine or is kept too long | OpenAI keeps no copy; local chat history deleted after 90 days | §7 |
+| Mistakes stay invisible | Responsible AI page: misses, false alarms and why | §8 |
+| An LLM misreads an advisory or invents a weekly fact | Quote check on every field; regexes and judge on the summary | §9 |
 
 ## 1. Model and data documentation
 
@@ -412,9 +414,59 @@ three answers each:
   - "Double-checking the figures" then showed, and the stream closed at 14.8 s with no note.
   - The verdict was logged: 10 claims checked, none unsupported, $0.0005.
 
+## 8. The Responsible AI page: the model's mistakes
+
+`/responsible` (data from `edgewatch rai-errors` and the stored reports) shows the production
+model's errors on validation and live data. The test split stays as reported.
+
+- **Missed:** exploited CVEs ranked outside the top 10%, each with its rank and the features
+  that pulled its score down, measured against the average core edge CVE in training (the
+  same contributions Ask EdgeWatch's `explain_score` gives).
+- **Why:** each miss gets the reason class of the feature that pulled hardest, with counts.
+  Live, 13 of 32 were missed:
+
+  | Reason | Live | Validation |
+  |---|---|---|
+  | Vendor KEV history below average | 8 | 4 |
+  | Not an authentication bypass | 2 | 0 |
+  | Published in a large vendor batch | 1 | 1 |
+  | Lower CVSS than usual | 1 | 0 |
+  | Needs a login or local access | 1 | 0 |
+  | Low EPSS at publication | 0 | 1 |
+
+  The vendor-history weight is the main cause, as the fairness report suggested (§2).
+- **False alarms:** flagged CVEs KEV did not list within 30 days (29 of 48 flagged live).
+  Several were exploited after all: KEV listed them later, or the vendor's advisory (§9) says
+  so. KEV is a lower bound, so the false-alarm count is too.
+- **How the model could change:** each class carries the change it points to (for example a
+  longer, shrunk vendor history; batch size interacting with severity; vendor-reported
+  exploitation from advisories fetched on day one). Any change is written down first, tested
+  on the rolling folds, promoted only by the pre-registered rule after running as the shadow
+  model, and logged. Nothing is fitted to the listed misses.
+- The same page shows fairness gaps, calibration (lr-small's scores average 0.018 against an
+  observed rate of 0.041: read them as ranks), the monitoring checks, the change log, the
+  brief review and the language-model checks.
+
+## 9. Part 3 language-model features
+
+- **Advisory reading.** The chat model extracts affected and fixed versions, workarounds,
+  exploitation status and fix status from fetched vendor pages. Every field must quote the
+  page; a field whose quote is not found, or whose versions are not in its quote, is
+  dropped. Over 2,011 advisories, 23,041 of 23,385 fields kept (98.5%). Shown with the fetch date and marked
+  as hindsight; never a ranking input until day-one copies exist and pass the rolling
+  evaluation.
+- **Weekly summary.** Written only from facts EdgeWatch computes (new edge KEV entries and
+  whether the model flagged them, what it flagged, trending vendors, live accuracy). The
+  grounding regexes and the judge check it against those facts, with one rewrite; claims
+  still unsupported are shown under the text. Machine-written, labelled as such.
+
 ## Remaining limitations
 
-- Brief accuracy has no human review yet (§3).
+- Brief accuracy has little human review yet (§3).
+- Reason classes name the single feature that pulled hardest. A miss usually has several
+  causes, and the contributions are measured against an average CVE, not a counterfactual.
+- Advisory fields are read from pages fetched after publication, so they describe the
+  vendor's current view, not what was known on day one.
 - Fairness groups are small; only the router gap clears the noise. Other gaps below about
   15 points cannot be ruled in or out.
 - The red-team set is small (22) and fixed. It tests known attack shapes, including scripted

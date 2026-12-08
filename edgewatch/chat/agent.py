@@ -52,6 +52,8 @@ How to answer:
 - Keep two kinds of fact apart. Day-one facts (description, CVSS, EPSS at publication, the model's score)
   were known when the CVE was published. Hindsight (whether and when CISA later listed it in KEV) was not;
   label it ("CISA later added it to KEV on ...").
+- For fixes, affected versions and workarounds use get_cve's vendor_advisories (quote-checked fields read
+  from the vendor's page) and give the page's fetch date; say when no advisory was read.
 - A score is a ranking for triage, not proof of exploitation. "Flagged" means in the model's top 10%.
   Never say a CVE is exploited unless KEV lists it. Quote ranks as returned ("rank 12 of 479",
   "top 2.5%"); never work out a rank yourself. When an answer gives a model's score or rank, add one
