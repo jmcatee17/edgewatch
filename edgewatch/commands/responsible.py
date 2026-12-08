@@ -96,4 +96,25 @@ def review(args) -> None:
         print(_tally_line(name, t))
 
 
-COMMANDS = {"fairness": fairness, "feedback": feedback, "review": review}
+def _errors_view(name: str, v: dict) -> None:
+    s = v["summary"]
+    if not s:
+        print(f"\n{name}: no scores stored")
+        return
+    print(f"\n{name.upper()}: {s['cves']} core CVEs, {s['exploited']} exploited, recall@10% {pct(s['recall']).strip()}; "
+          f"{s['missed']} missed, {s['false_alarms']} false alarms of {s['flagged']} flagged")
+    for cls, n in s["miss_reasons"].items():
+        print(f"  {n:>3}  {cls}")
+    for m in v["misses"][:10]:
+        print(f"    {m['cve_id']:<17} {str(m['edge_vendor']):<20} top {m['rank_top_pct']:>5}%  {m['reason']}")
+
+
+def rai_errors(args=None) -> None:
+    from ..modeling.errors import analyse
+    rep = analyse()
+    print(f"ERROR ANALYSIS: {rep['model']} (stored for the Responsible AI page, /responsible)")
+    for name, v in rep["views"].items():
+        _errors_view(name, v)
+
+
+COMMANDS = {"fairness": fairness, "feedback": feedback, "review": review, "rai-errors": rai_errors}

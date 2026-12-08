@@ -3,8 +3,8 @@
     answer = ask("Why is CVE-2026-1234 ranked so high?")
 
 One turn: the agent calls tools (tools.py) until it can answer, the answer is checked
-against what the tools returned (grounding.py), a failed check gets one rewrite on the
-escalation model, citations become links, and the turn is logged to `chat_turns` with
+against what the tools returned (grounding.py, and judge.py when EDGEWATCH_CHAT_JUDGE=before),
+a failed check gets one rewrite on the escalation model, citations become links, and the turn is logged to `chat_turns` with
 its tool calls, tokens and cost. A daily spending cap stops new turns once reached.
 """
 from __future__ import annotations
@@ -52,6 +52,8 @@ How to answer:
 - Keep two kinds of fact apart. Day-one facts (description, CVSS, EPSS at publication, the model's score)
   were known when the CVE was published. Hindsight (whether and when CISA later listed it in KEV) was not;
   label it ("CISA later added it to KEV on ...").
+- For fixes, affected versions and workarounds use get_cve's vendor_advisories (quote-checked fields read
+  from the vendor's page) and give the page's fetch date; say when no advisory was read.
 - A score is a ranking for triage, not proof of exploitation. "Flagged" means in the model's top 10%.
   Never say a CVE is exploited unless KEV lists it. Quote ranks as returned ("rank 12 of 479",
   "top 2.5%"); never work out a rank yourself. When an answer gives a model's score or rank, add one
@@ -152,6 +154,16 @@ def _check_budget(log_turn: bool) -> None:
         raise CostCapReached(f"daily chat budget of ${cap:.2f} reached")
 
 
+async def _verify(answer: str, calls: list, question: str) -> tuple[dict, float]:
+    """The fact check and what it cost: regexes, then the judge model in "before" mode. (In the
+    default "after" mode the judge runs once the answer is shown: judge.after.)"""
+    if settings.chat_judge != "before":
+        return grounding.check(answer, calls, question), 0.0
+    from . import judge
+    g = await judge.acheck(answer, calls, question)
+    return {k: v for k, v in g.items() if k != "cost_usd"}, g["cost_usd"]
+
+
 async def _rewrite(res, calls: list, g: dict, question: str, rewrite_model, tools) -> dict:
     """One more pass after a failed fact check, with the problems listed."""
     fix = ("Your draft answer failed EdgeWatch's fact check:\n- " + "\n- ".join(g["problems"]) +
@@ -163,8 +175,8 @@ async def _rewrite(res, calls: list, g: dict, question: str, rewrite_model, tool
                                         settings.chat_max_turns)
     answer2 = str(res2.final_output or "").strip()
     calls = calls + calls2
-    g2 = grounding.check(answer2, calls, question)
-    return {"res": res2, "calls": calls, "answer": answer2, "ti": ti2, "to": to2, "cost": _cost(rname, ti2, to2),
+    g2, judged = await _verify(answer2, calls, question)
+    return {"res": res2, "calls": calls, "answer": answer2, "ti": ti2, "to": to2, "cost": _cost(rname, ti2, to2) + judged,
             "grounding": {**g2, "rewritten": True, "first_problems": g["problems"]}}
 
 
@@ -172,7 +184,7 @@ def _shown(answer: str, calls: list, g: dict, link_base: str) -> str:
     shown = grounding.linkify(answer, calls, link_base)
     if not g["ok"]:
         shown += ("\n\n_Note: EdgeWatch could not verify every detail above against its data "
-                  f"({'; '.join(p.split(':')[0] for p in g['problems'])}). Check the linked records._")
+                  f"({'; '.join(dict.fromkeys(p.split(':')[0] for p in g['problems']))}). Check the linked records._")
     return shown
 
 
@@ -193,9 +205,10 @@ async def _answer(question: str, history, model, rewrite_model, tools, rewrite: 
     inp = (history or []) + [{"role": "user", "content": question}]
     res, calls, ti, to = await _run(build_agent(model, tools), inp, settings.chat_max_turns)
     answer = str(res.final_output or "").strip()
-    g = {**grounding.check(answer, calls, question), "rewritten": False}
+    g, judged = await _verify(answer, calls, question)
+    g = {**g, "rewritten": False}
     turn = {"res": res, "calls": calls, "answer": answer, "grounding": g, "ti": ti, "to": to,
-            "cost": _cost(name, ti, to), "name": name}
+            "cost": _cost(name, ti, to) + judged, "name": name}
     if g["ok"] or not rewrite:
         return turn
     r = await _rewrite(res, calls, g, question, rewrite_model, tools)
@@ -227,14 +240,19 @@ async def aask(question: str, history: list | None = None, thread_id: str | None
 _LOOP: asyncio.AbstractEventLoop | None = None
 
 
-def ask(question: str, **kw) -> dict:
-    """Synchronous wrapper. Reuses one event loop: the SDK's shared OpenAI client keeps its
+def run_sync(coro):
+    """Run a coroutine on one reused event loop: the SDK's shared OpenAI client keeps its
     connection pool bound to the loop that first used it, so a fresh asyncio.run per question
     fails every other call with "Event loop is closed"."""
     global _LOOP
     if _LOOP is None or _LOOP.is_closed():
         _LOOP = asyncio.new_event_loop()
-    return _LOOP.run_until_complete(aask(question, **kw))
+    return _LOOP.run_until_complete(coro)
+
+
+def ask(question: str, **kw) -> dict:
+    """Synchronous wrapper around aask."""
+    return run_sync(aask(question, **kw))
 
 
 def check_models() -> dict:

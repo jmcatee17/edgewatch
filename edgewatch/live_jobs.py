@@ -3,7 +3,8 @@
     step_score_live    score new live CVEs with the frozen models, then check their weights
     step_explain_live  briefs for newly flagged live CVEs (needs mlx-lm)
     step_purge_chat    delete chat history past its retention limit (retention.py)
-    daily_live         all three, in that order; the end of pipeline.daily
+    daily_live         those three in order, then Part 3 (intel/jobs.py: advisories, weekly summary);
+                       the end of pipeline.daily
 
 Split out of pipeline.py to keep its fan-out within the Topos limit.
 """
@@ -57,6 +58,8 @@ def step_purge_chat() -> int:
 
 
 def daily_live() -> None:
+    from .intel.jobs import daily_intel
     step_score_live()
     step_explain_live()
     step_purge_chat()
+    daily_intel()

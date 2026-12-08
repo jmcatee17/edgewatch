@@ -21,7 +21,7 @@
     <div class="panel-body ask-notes">
       <p><b>Tools first.</b> Each answer is built from lookups against EdgeWatch's database: CVE records, the frozen models' scores, KEV history, the live scorecard. The steps show while it works.</p>
       <p><b>Retrieval.</b> Vendor advisories, KEV entries, briefs and the project docs are searched by keyword and by meaning; quoted passages are cited with numbered links.</p>
-      <p><b>Checked.</b> Before an answer is shown, CVE ids, figures, KEV claims and citations are checked against what the tools returned. A failed check gets one rewrite; anything still unverified is marked.</p>
+      <p><b>Checked.</b> Before an answer is shown, CVE ids, figures, KEV claims and citations are checked against what the tools returned. A failed check gets one rewrite; anything still unverified is marked. Then a second model double-checks each figure against the same lookups; if a claim doesn't match, a note follows the answer.</p>
       <p><b>Day one vs hindsight.</b> Scores use only what was known at publication. Whether CISA later listed a CVE in KEV is labelled as hindsight.</p>
       <p><b>Check before acting.</b> Answers are machine-written. Scores are a ranking for triage, not proof of exploitation, and come with the model's live accuracy.</p>
       <p><b>Privacy.</b> Your questions are sent to OpenAI (not stored there) and kept here for 90 days. Don't paste hostnames, customer names or other confidential details.</p>

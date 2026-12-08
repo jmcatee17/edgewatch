@@ -158,6 +158,7 @@ def get_cve(cve_id: str) -> dict:
         vendor = c["edge_vendor"] or c["vendor"]
         pub = (lab or c)["published"][:10]
         ctx = publication_context(conn, vendor, pub, cve_id)
+        advisories = _advisories(conn, cve_id)
     brief = r["brief"]
     return {
         "found": True, "cve_id": cve_id, "published": pub,
@@ -167,7 +168,34 @@ def get_cve(cve_id: str) -> dict:
         "scores": scores,
         "brief": {"text": brief["text"], "prompt_version": brief["prompt_version"]} if brief else None,
         "hindsight": _hindsight(lab, r["kev"]),
+        "vendor_advisories": advisories,
     }
+
+
+ADVISORY_NOTE = ("Read by a language model from the vendor's advisory page; every value has a quote found on "
+                 "the page. Pages are fetched after publication and edited later, so this is hindsight: give "
+                 "the fetch date when you use it.")
+
+
+MAX_ADVISORY_ITEMS = 12      # per list per page: version tables can run to dozens of rows
+MAX_QUOTE_CHARS = 160
+
+
+def _short(items: list[dict]) -> list[dict]:
+    return [{"value": i["value"], "quote": i["quote"][:MAX_QUOTE_CHARS]} for i in items[:MAX_ADVISORY_ITEMS]]
+
+
+def _page(p: dict) -> dict:
+    lists = {k: _short(p[k]) for k in ("affected_versions", "fixed_versions", "workarounds")}
+    status = {k: {"status": p[k]["status"], "quote": p[k]["quote"][:MAX_QUOTE_CHARS]} for k in ("exploitation", "fix")}
+    return {"url": p["url"], "vendor": p["vendor"], "fetched": p["fetched"], **lists, **status}
+
+
+def _advisories(conn, cve_id: str) -> dict | None:
+    """Fixed and affected versions, workarounds, exploitation and fix status from vendor advisories."""
+    from ..intel.advisories import for_cve
+    pages = for_cve(conn, cve_id)
+    return {"note": ADVISORY_NOTE, "pages": [_page(p) for p in pages]} if pages else None
 
 
 def publication_context(conn, vendor: str | None, published: str, cve_id: str | None = None) -> dict:

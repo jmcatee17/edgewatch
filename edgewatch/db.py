@@ -190,6 +190,32 @@ CREATE TABLE IF NOT EXISTS advisories (
     fetched_at  TEXT NOT NULL
 );
 
+-- Structured fields read from each advisory by an LLM (intel/advisory_fields.py). Every kept
+-- field has a quote found in the page text; fields whose quote was not found are in `dropped`.
+CREATE TABLE IF NOT EXISTS advisory_fields (
+    url            TEXT PRIMARY KEY,
+    fetched_at     TEXT NOT NULL,                -- the advisories row this was read from
+    model          TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    fields         TEXT NOT NULL,                -- JSON: the checked fields
+    dropped        TEXT NOT NULL,                -- JSON: fields removed by the quote check
+    cost_usd       REAL,
+    extracted_at   TEXT NOT NULL
+);
+
+-- The weekly threat summary (intel/weekly.py): the facts, the text written from them, and the checks.
+CREATE TABLE IF NOT EXISTS weekly_summaries (
+    week        TEXT PRIMARY KEY,                -- ISO week, e.g. 2026-W46
+    start       TEXT NOT NULL,
+    end         TEXT NOT NULL,
+    facts       TEXT NOT NULL,                   -- JSON (intel/weekly_facts.py)
+    text        TEXT NOT NULL,
+    checks      TEXT NOT NULL,                   -- JSON {ok, problems, judge, rewritten}
+    model       TEXT NOT NULL,
+    cost_usd    REAL,
+    created_at  TEXT NOT NULL
+);
+
 -- Retrieval index (chat/rag.py): one row per chunk, plus an FTS5 mirror and vectors.
 CREATE TABLE IF NOT EXISTS rag_chunks (
     chunk_id    TEXT PRIMARY KEY,               -- <source_type>:<key>:<n>

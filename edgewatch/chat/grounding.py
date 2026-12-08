@@ -1,6 +1,7 @@
 """Checks on an answer before it is shown, against what the tools actually returned.
 
-The checks are deliberately simple and conservative (regexes, not a second model):
+The checks are deliberately simple and conservative regexes. A second check by a model, for
+correct figures read wrongly, is in judge.py (on when EDGEWATCH_CHAT_JUDGE=1):
 
     unknown_cve       the answer names a CVE id no tool returned
     unsupported_number  a percentage or probability in the answer appears in no tool output

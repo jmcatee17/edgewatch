@@ -286,6 +286,22 @@ def api_review_save(cve_id: str, verdict: Verdict):
     return review.summary(review.load(settings.review_sheet)[1])
 
 
+@app.get("/api/weekly", tags=["production"])
+def api_weekly(week: str | None = Query(None, pattern=r"^\d{4}-W\d{2}$"), conn=Depends(db)):
+    """A stored weekly threat summary (the latest by default): the text, the facts it was written
+    from, and its checks. `weeks` lists every stored week."""
+    from ..intel import weekly
+    return {"summary": weekly.get(conn, week), "weeks": weekly.weeks(conn)}
+
+
+@app.get("/api/responsible", tags=["system"])
+def api_responsible(conn=Depends(db)):
+    """Responsible AI evidence from stored reports: misses and false alarms with reasons, subgroup
+    gaps, calibration, monitoring checks, model change log, brief review, chat and judge checks."""
+    from .. import rai
+    return rai.page(conn)
+
+
 # ------------------------------------------------------------ pages
 
 NAV = [
@@ -293,7 +309,9 @@ NAV = [
     ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
     ("health", "System health", None),
+    ("weekly", "Weekly summary", None),
     ("review", "Brief review", None),
+    ("responsible", "Responsible AI", None),
     ("ask", "Ask EdgeWatch", None),
 ]
 
@@ -335,6 +353,24 @@ def health_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "health.html", {
         "nav": NAV, "active": "health",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/weekly", response_class=HTMLResponse, include_in_schema=False)
+def weekly_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "weekly.html", {
+        "nav": NAV, "active": "weekly",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/responsible", response_class=HTMLResponse, include_in_schema=False)
+def responsible_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "responsible.html", {
+        "nav": NAV, "active": "responsible",
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

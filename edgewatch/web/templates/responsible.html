@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Responsible AI · EdgeWatch{% endblock %}
+{% block crumb %}Responsible AI{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Responsible AI</h1>
+    <p>Where the production model and the language-model features go wrong, and how each is checked. Validation and live data only: the test split was scored once and stays as reported.</p>
+  </div>
+  <div class="seg" id="rai-view" role="group" aria-label="Data">
+    <button type="button" data-v="live" aria-pressed="true">Live</button>
+    <button type="button" data-v="validation" aria-pressed="false">Validation</button>
+  </div>
+</div>
+<div class="board">
+  <section class="panel span-12"><div class="stats" id="rai-stats"></div></section>
+  <section class="panel span-5">
+    <div class="panel-head"><h2>Why exploited CVEs were missed</h2><span class="hint">feature that pulled each score down most</span></div>
+    <div class="panel-body flush" id="rai-classes"></div>
+  </section>
+  <section class="panel span-7">
+    <div class="panel-head"><h2>Missed: exploited, ranked outside the top 10%</h2><span class="hint" id="rai-miss-n"></span></div>
+    <div class="panel-body flush scroll rai-scroll" id="rai-misses"></div>
+  </section>
+  <section class="panel span-7">
+    <div class="panel-head"><h2>False alarms: flagged, not in KEV within 30 days</h2><span class="hint" id="rai-fp-n"></span></div>
+    <div class="panel-body flush scroll rai-scroll" id="rai-fps"></div>
+    <div class="aid-note">Some false alarms were exploited after all: listed in KEV after the 30-day window, or the vendor's advisory reports exploitation. Those count against the model here but are the queue working as intended.</div>
+  </section>
+  <section class="panel span-5">
+    <div class="panel-head"><h2>How the model could change</h2><span class="hint">without chasing these examples</span></div>
+    <div class="panel-body" id="rai-change"></div>
+  </section>
+  <section class="panel span-6">
+    <div class="panel-head"><h2>Fairness and calibration</h2><span class="hint" id="rai-fair-at"></span></div>
+    <div class="panel-body" id="rai-fair"></div>
+  </section>
+  <section class="panel span-6">
+    <div class="panel-head"><h2>Monitoring</h2><span class="hint">System health checks and model change log</span></div>
+    <div class="panel-body" id="rai-mon"></div>
+  </section>
+  <section class="panel span-12">
+    <div class="panel-head"><h2>Language-model checks</h2><span class="hint">briefs, Ask EdgeWatch, the judge and the advisory reader</span></div>
+    <div class="panel-body flush" id="rai-genai"></div>
+  </section>
+</div>
+<script type="module" src="/static/responsible.js"></script>
+{% endblock %}

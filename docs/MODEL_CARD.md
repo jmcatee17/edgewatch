@@ -133,6 +133,12 @@ From `edgewatch fairness`; details in [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md#2-ve
   CVE from a "quiet" vendor is the hardest case for both models.
 - **Vendor batches.** Same-vendor CVEs published together pull each other down (negative
   weight). A real exploited CVE inside a large bundle can be ranked low.
+- **Why live misses were missed** (`edgewatch rai-errors`, the Responsible AI page). Of 32
+  exploited live CVEs whose window has closed, 13 ranked outside the top 10%. For 8 of them
+  the feature that pulled hardest was the vendor's past-year KEV history; then not an auth
+  bypass (2), a large vendor batch, lower CVSS, and needing a login (1 each). On validation,
+  6 of 14 were missed (4 vendor history, 1 batch, 1 low EPSS). These are examples for finding
+  causes, not targets: a change goes through the rolling folds and the promotion rule.
 - **Input drift.** EPSS (rescaled in June 2026) and the device mix (router-heavy since
   2026-10) have both moved. The System health checks "EPSS input stable" and "day-one inputs
   stable" are failing as of this writing, so live accuracy deserves more weight than test
@@ -146,10 +152,16 @@ From `edgewatch fairness`; details in [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md#2-ve
     counts, other CVE ids, named threat actors, invented fix versions, "no fix" claims,
     length, and exploit detail.
   - Briefs are labelled machine-written. Human review is pending (see RESPONSIBLE_AI.md §3).
+- **Advisory reading and the weekly summary** (Part 3). The chat model reads vendor
+  advisories into fields, each kept only if its quote is found on the page, and writes a
+  weekly summary from computed facts, checked by the regexes and the judge. Neither feeds the
+  ranking: advisory pages change after publication, so they are hindsight.
 - **Ask EdgeWatch.**
   - An OpenAI model (EDGEWATCH_CHAT_MODEL) answers through read-only tools and retrieval.
   - Answers are grounding-checked and rewritten once if a check fails, and it runs under a
-    daily cost cap.
+    daily cost cap. A judge model then double-checks each answer after it is shown and adds a
+    note if a claim fails. It catches 31/34 planted misreadings that the regexes miss, and 8/8
+    answers that obey planted instructions (RESPONSIBLE_AI.md).
   - The question, its thread and the public data the tools return are sent to OpenAI with
     `store=False`. Local chat history is deleted after 90 days (RESPONSIBLE_AI.md §7).
   - Evaluated on 60 accuracy questions and a 22-question red-team set (RESPONSIBLE_AI.md §4).

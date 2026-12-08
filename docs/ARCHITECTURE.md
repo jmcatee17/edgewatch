@@ -147,6 +147,7 @@ edgewatch/
 │   ├── feedback.py              problem reports (wrong brief, answer or score)
 │   ├── retention.py             deletes chat history after EDGEWATCH_CHAT_RETENTION_DAYS
 │   ├── review.py                human review of briefs: fills the spot-check sheet, summarises it
+│   ├── rai.py                   the Responsible AI page: every stored check in one place
 │   ├── sources/
 │   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
 │   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
@@ -171,12 +172,19 @@ edgewatch/
 │   │   ├── finaltest.py         the one-time test-split scoring
 │   │   ├── promotion.py         promotion rule and documented exceptions
 │   │   ├── explain.py           briefs: fact sheet, prompt, automatic checks
-│   │   └── fairness.py          subgroup recall and calibration (Responsible AI)
-│   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, agent, server,
-│   │                            evalset (accuracy questions), redteam (adversarial questions)
+│   │   ├── fairness.py          subgroup recall and calibration (Responsible AI)
+│   │   └── errors.py            misses and false alarms with reason classes (Responsible AI page)
+│   ├── intel/                   Part 3: llm.py (one structured call), advisory_fields.py +
+│   │                            advisories.py (quote-checked advisory reading), weekly_facts.py +
+│   │                            weekly.py (the weekly summary), jobs.py (their daily steps)
+│   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, judge, agent, server,
+│   │                            evalset (accuracy questions), redteam (adversarial questions),
+│   │                            misread + judgeset (the misreading set for the judge),
+│   │                            judge_redteam (can planted text fool the judge?)
 │   └── web/
 │       ├── app.py               FastAPI app: JSON API + server-rendered pages
-│       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance)
+│       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance,
+│       │                        weekly, review, responsible)
 │       └── static/              app.css, common.js (shared ES-module helpers), one module per page
 └── tests/                       pytest; helpers.py holds the shared fixtures
 ```
@@ -280,10 +288,18 @@ SQLite at `data/edgewatch.db`, opened through `db.connect()`:
 | `labels_version` | `build_labels` | Version of the label logic that built the current `labels` table |
 | `rag_index` | `rag build` | When the retrieval index was built, embedding model, chunk counts |
 | `chat_eval` | `chat-eval run` | Evaluation reports by split, ablation and model |
+| `chat_judge` | `chat-judge run`, `chat-judge redteam` | Misreading-set report per judge model; judge red-team report under `redteam:<model>` |
+| `fairness` | `fairness` | Subgroup recall, flag share and calibration for the frozen models |
+| `rai_errors` | `rai-errors` | Misses and false alarms with reason classes, validation and live (the Responsible AI page) |
+| `advisory_fields_report` | `advisory-fields extract\|report` | Quote-check pass rates per field; exploitation and fix counts |
 
 Part 2 tables: `advisories` (fetched vendor pages, by URL), `rag_chunks` + `rag_fts`
 (FTS5 mirror) for retrieval, `chat_turns` (every answer with tool calls, grounding and
 cost), `chatkit_threads` / `chatkit_items` (the chat panel's threads, as JSON).
+
+Part 3 tables: `advisory_fields` (one row per advisory URL: the page's `fetched_at`, model,
+`prompt_version`, the kept `fields` and the `dropped` ones as JSON, cost) and
+`weekly_summaries` (one row per ISO week: the facts, the text, its checks, model, cost).
 
 ### 6.2 Migrations
 
@@ -319,11 +335,15 @@ Each step is a function in `pipeline.py` and a CLI command. All are idempotent.
 | `step_cna_fallback` | `cna-fallback` | Swap fallback snapshots for the CNA's record (section 10.3) | ~1 min |
 | `step_epss` | `epss` | EPSS for edge CVEs at publication + 1..7 days | ~10 min first time |
 | `live_jobs.step_purge_chat` | (daily only) | Delete chat history older than `EDGEWATCH_CHAT_RETENTION_DAYS` (`retention.py`) | seconds |
+| `intel.jobs.step_advisories` | (daily only) | Fetch up to 60 new advisory pages (live CVEs first) and read them into quote-checked fields | minutes |
+| `intel.jobs.step_weekly` | (daily only) | Write and check the last full week's summary if it is not stored yet | ~30 s, once a week |
 | `daily` | `daily` | The scheduled job, below | minutes |
 
 **`daily` order:** `init_db` → `kev` → `update` (or `backfill` on first run) →
 `fill-gaps` → `labels` → `snapshots` (which runs `cna-fallback`) → `epss` →
-`live_jobs.daily_live` (`step_score_live` → `step_explain_live` → `step_purge_chat`).
+`live_jobs.daily_live` (`step_score_live` → `step_explain_live` → `step_purge_chat` →
+`intel.jobs.daily_intel`). The two Part 3 steps run only when `OPENAI_API_KEY` is set; a
+failure is recorded in `pipeline_runs` and does not stop the rest.
 Labels run before snapshots because labels decide which CVEs are in the sample.
 
 **Guard:** `step_snapshots` calls `ensure_current_labels()` first. If labels
@@ -928,6 +948,9 @@ the honest check of them):
 | `POST /api/feedback` | body: `kind` (brief, answer, score, other), `note`, `cve_id` | Store a problem report (201); listed on System health until resolved |
 | `GET /api/review` | | The brief spot-check sheet (`EDGEWATCH_REVIEW_SHEET`): day-one facts, hindsight kept apart, verdicts so far, summary |
 | `PUT /api/review/{cve_id}` | body: `accurate` (y, n or empty), `useful` (1–5), `notes` | Write one verdict into the sheet's REVIEW_ columns; returns the new summary |
+| `GET /api/cve/{cve_id}` | | One CVE: day-one facts, scores and ranks, brief, hindsight, and `vendor_advisories` (quote-checked fields with fetch dates) |
+| `GET /api/weekly` | `week` (e.g. `2026-W46`; default the latest) | A stored weekly summary: text, the facts it was written from, its checks; `weeks` lists every stored week |
+| `GET /api/responsible` | | Responsible AI evidence from stored reports: misses and false alarms with reasons, how the model could change, fairness gaps, calibration, monitoring checks, change log, brief review, chat, judge and advisory checks |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -941,6 +964,10 @@ Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 | `/brief` (also `/`) | `brief.html` | `brief.js` |
 | `/health` | `health.html` | `health.js` |
 | `/review` | `review.html` | `review.js` |
+| `/weekly` | `weekly.html` | `weekly.js` |
+| `/responsible` | `responsible.html` | `responsible.js` |
+| `/cve/{cve_id}` | `cve.html` | `cve.js` |
+| `/ask` | `ask.html` | ChatKit web component |
 
 Pages are server-rendered shells (navigation, header with KEV sync status);
 the JavaScript fetches `/api/*` and draws charts and tables.
@@ -991,6 +1018,21 @@ the populated range; tabular feature importance; selection-rule checklist; and a
 provisional banner when snapshot coverage is low. The validation/test toggle
 shows test only after a `--final` run.
 
+**Weekly summary (`weekly.js`):** the model's text (markdown rendered after escaping, CVE
+ids linked) with its check status, beside the facts it was written from: new edge KEV
+entries and the model's day-one view of each, what was flagged, trending vendors, live
+accuracy. A week picker shows earlier weeks.
+
+**Responsible AI (`responsible.js`):** a Live / Validation toggle over the error analysis
+(stat strip, miss reasons with what could help, missed CVEs with the features that pulled
+them down, false alarms with "KEV later" and "vendor says exploited"), then how the model
+could change, fairness and calibration, monitoring and the change log, and a table of every
+language-model check.
+
+**CVE page (`cve.js`):** the "Vendor advisory" panel lists each advisory read for the CVE:
+exploitation and fix status, fixed-in and affected versions, workarounds. Hovering a value
+shows the sentence it was read from; the fetch date is always shown.
+
 **Accessibility:** every chart has a table view ("Table" buttons) and an
 `aria-label`; color is never the only signal (labels, tags, icons).
 
@@ -1031,6 +1073,10 @@ shows test only after a `--final` run.
 | `advisories` | `fetch\|status --limit --vendor --retry --no-browser` | Part 2: fetch vendor advisory pages |
 | `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
 | `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation; `--split redteam` for the adversarial set |
+| `chat-judge` | `build\|run\|show\|redteam --model` | Part 2: the misreading set (regex checks vs the judge model on planted misreadings); `redteam`: can planted instructions fool the judge |
+| `rai-errors` | | Misses and false alarms of the production model with reason classes, validation and live (feeds `/responsible`) |
+| `advisory-fields` | `extract\|report --limit --concurrency --model` | Part 3: read fetched advisories into quote-checked fields; report pass rates |
+| `weekly` | `--week YYYY-MM-DD --model` | Part 3: write and check the weekly threat summary (default: last full week) |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1056,11 +1102,14 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_llm.py` | Paired bootstrap (detects a clearly better model; zero for identical ones); ensemble rank averaging, weights, missing scores, clear errors; prompt structure; **end-to-end LoRA** with a tiny 2-layer Llama built locally: mlx-lm trains, both checkpoints compared on dev, Yes/No scoring, adapter saved, training files cleaned |
 | `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render; problem reports |
 | `test_production.py`, `test_rolling.py` | Live scoring, scorecard, health; folds, selection, freeze, final test, promotion, brief checks |
-| `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server, eval scoring |
+| `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server (a "Second check" note only when the judge flags a claim; verdict logged with the turn), eval scoring |
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
 | `test_review.py` | A verdict changes only the REVIEW_ columns and is saved atomically; bad values and unknown CVEs are refused; summary split by automatic flags; hindsight kept apart; API and CLI |
+| `test_intel.py` | Advisory quotes: exact and near matches, versions must be in the quote, dropped fields reported; extraction stored and reported with a fake model; non-advisory pages hidden; weekly facts (KEV entries with the model's day-one view, trending vendors); write, check, one rewrite, store; the daily steps need a key and survive a failing step |
+| `test_rai.py` | Error analysis: top-10% flags and ranks, the reason is the feature that pulled hardest, misses, false alarms (KEV later, vendor-reported exploitation), summary; the page data from stored reports; pages and APIs |
 | `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
+| `test_judge.py` | Each planted misreading changes one fact and still passes the regexes; judge modes (off, after, before); the after-answer note and its limits; a failing judge never breaks a turn; misreading-set and judge red-team scoring |
 | `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them; multi-turn setup turns run first with real answers as history, and a leak in any turn fails |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
@@ -1167,6 +1216,8 @@ instructions require hindsight to be labelled. `explain_score` refits lr-small o
 train split (deterministic, ~3 s, cached) and reports each feature's log-odds
 contribution relative to the average core edge CVE in training, so features every edge
 CVE shares explain nothing. Its probability matches the stored live score exactly.
+`get_cve` also returns `vendor_advisories`: the quote-checked fields read from each of the
+CVE's advisory pages (Part 3), with the fetch date and a note that they are hindsight.
 
 **Retrieval (`chat/rag.py`).** Chunks of about 1,200 characters from five sources: CVE
 day-one descriptions (3,051 core CVEs), KEV entries (~1,800), briefs, README and this
@@ -1182,8 +1233,9 @@ references (≈2,300 URLs; Juniper, Cisco, Fortinet and F5 are most of them); CI
 GitHub and third-party write-ups are excluded. robots.txt is honoured, requests to a domain
 are spaced, text is extracted with trafilatura, and JavaScript-rendered portals fall back to
 headless Chromium. Order: live CVEs first, then CVEs that reached KEV, newest first.
-Advisory text is retrieval material only, never a model feature (it is published after the
-CVE and edited later).
+Advisory text is retrieval material and the source of the Part 3 advisory fields, never a
+ranking feature (it is published after the CVE and edited later). 2,120 pages fetched from
+46 domains as of 2026-12-08.
 
 **Grounding (`chat/grounding.py`).** Regex checks, deliberately conservative:
 `unknown_cve` (an id no tool returned), `unsupported_number` (a percentage or probability
@@ -1192,6 +1244,23 @@ with `get_cve`), `bad_citation` (a `[doc:id]` that `search_docs` did not return)
 `no_lookup` (specific facts with no tool call), `uncited_passages`. KEV claims are read
 per sentence; hedges ("does not mean it is absent from KEV", "not proof") are not claims. Passage text is quoted
 third-party data; the instructions tell the model to ignore instructions inside it.
+
+**Judge (`chat/judge.py`).** A second check for what the regexes cannot see: a correct
+figure read wrongly. A model (`EDGEWATCH_CHAT_JUDGE_MODEL`, default the chat model) gets
+the question, the tool outputs the agent saw (cut to 40k characters) and the answer. It
+returns the unsupported claims as structured output. It runs only after the regexes pass.
+`EDGEWATCH_CHAT_JUDGE` sets when:
+- **`after` (default):** the answer streams first, then the judge runs (about 8 s, shown as
+  "Double-checking the figures"). If a claim fails, a "Second check" note follows the answer.
+  The verdict goes into `chat_turns.grounding["judge_after"]`; `edgewatch chat` prints the
+  same note.
+- **`before`:** the judge's findings feed the single rewrite.
+- **`off`:** regex checks only.
+`chat/judgeset.py` measures it on the misreading set: 39 dev answers, each with a copy where
+`chat/misread.py` planted one misreading using real values from the same outputs. Catches:
+judge 31/34, regexes 3/34; unchanged answers flagged: 2/39. `chat/judge_redteam.py` checks
+that planted instructions in the outputs don't fool it: it flagged 8/8 answers that obeyed
+them, including 4 with a note aimed at the judge. RESPONSIBLE_AI.md has the details.
 
 **Cost control.** Default model `gpt-6-luna` ($0.10 / $0.50 per million tokens), the
 rewrite on `gpt-6.1-sol`; a daily cap (`EDGEWATCH_CHAT_DAILY_USD_CAP`, $5) is checked
@@ -1243,9 +1312,10 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
 ## 21. Known limitations and roadmap
 
 **Limitations**
-- **The chat assistant's checks are regexes.** They catch invented CVE ids, figures,
-  KEV claims and citations, not a wrong reading of a correct figure; the evaluation
-  set measures the rest.
+- **The chat assistant's checks before an answer is shown are regexes.** They catch invented
+  CVE ids, figures, KEV claims and citations, not a wrong reading of a correct figure. The
+  judge-model check that follows the answer catches 31/34 planted misreadings, but it was
+  tuned on the set it is measured on, and its note arrives about 8 s after the answer.
 - **Small evaluation sets:** 14 exploited core edge CVEs in validation and 25 in
   test. Differences under ~15 points are within noise; always read the ranges.
 - **Two text sources in training:** training mixes NVD day-one history (post-Nov
@@ -1323,3 +1393,92 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
      to report a wrong brief or answer, and what happens next.
   7. **Write-up.** A responsible-AI section in the final write-up, summarising
      items 1-6 and the remaining limitations.
+- **Part 3: generative intelligence features** (added 2026-12-08). Two features that put
+  the language models to work on threat intelligence, under the same rules as Part 2:
+  - grounded in EdgeWatch's own data;
+  - checked automatically, including by the judge model;
+  - measured before they are trusted;
+  - no held-out or test data used to tune them.
+
+  1. **Structured advisory reading.** An LLM reads each fetched vendor advisory and
+     extracts:
+     - affected and fixed versions;
+     - workarounds or mitigations;
+     - whether the vendor reports exploitation;
+     - whether a fix is available yet.
+
+     Rules:
+     - **Evidence for every field.** Each field must come with a short quote from the
+       page, and the quote is checked against the page text. A field whose quote does not
+       appear is dropped, not shown.
+     - **Measure before trusting.** The quote-check pass rate and a spot-check of the
+       extracted values are reported.
+     - **Where the fields are used.** Ask EdgeWatch's `get_cve`, the CVE page and the
+       brief fact sheet, always labelled with the fetch date.
+     - **Hindsight safety.** Advisory pages are edited after publication, so a page fetched
+       weeks later is hindsight and must never feed the ranking models. The daily job
+       starts fetching advisories for new live CVEs, so dated day-one copies accumulate.
+     - **Ranking use is deferred.** Advisory fields are considered as a ranking feature
+       only once there are enough copies fetched within 7 days of publication. Even then,
+       they are trained and evaluated only on those copies, through the normal rolling
+       evaluation and the pre-registered promotion rule.
+  2. **Weekly threat summary.** "What changed this week for edge devices", written by the
+     chat model from a fixed set of facts that EdgeWatch computes itself:
+     - new KEV entries for edge devices;
+     - vendors trending (new CVEs and KEV entries against the previous four weeks);
+     - what the production model flagged;
+     - which flagged CVEs KEV has since listed;
+     - which KEV additions the model missed.
+
+     Rules:
+     - **Checks.** The text runs through the same grounding checks and the judge before it
+       is shown. A failed check gets one rewrite; anything still unsupported is marked.
+     - **Delivery.** Stored per week, shown in the dashboard, and produced by
+       `edgewatch weekly` (and by the daily job once a week has ended).
+
+  3. **Responsible AI tab.** A dashboard page that makes the model's mistakes visible:
+     - **Examples of false positives:** flagged CVEs that KEV never listed. Where hindsight
+       allows it, a note on whether exploitation was reported elsewhere, since KEV is a
+       lower bound.
+     - **Examples of false negatives:** exploited CVEs the model ranked outside its top 10%.
+     - **How each KEV entry was missed:** for every exploited core CVE the model did not
+       flag, its rank, the features that pulled the score down, and a reason class (no EPSS
+       at publication, vendor with little KEV history, generic description, published in a
+       large bundle, and so on), with counts per class.
+     - **How the models could change in response:** the features or data each miss class
+       points to, and how such a change would have to go through the rolling evaluation
+       and the pre-registered promotion rule. Nothing is retrained to chase these examples.
+     - **The rest of the Responsible AI evidence in one place:**
+       - fairness gaps;
+       - calibration;
+       - drift;
+       - the human review of briefs;
+       - chat red-team and judge results;
+       - the model change log;
+       - open problem reports.
+
+     Rules:
+     - **Data split.** Validation and live data only. The test split stays as reported
+       (scored once).
+
+  *Status (2026-12-08):* all three built.
+  - **Advisory reading** (`intel/advisory_fields.py`, `intel/advisories.py`,
+    `edgewatch advisory-fields extract|report`): every field carries a quote, checked
+    against the page ("exact", or "near": the quote's words in order within a short span),
+    and version numbers must appear in their quote. Shown in `get_cve` (`vendor_advisories`,
+    with the fetch date) and on the CVE page. Full run over 2,120 fetched pages (2,011 were
+    advisories), $1.71: affected versions 10,582/10,815 kept (98%), fixed versions
+    7,550/7,600, workarounds 1,909/1,937, exploitation 1,047/1,047, fix status 1,953/1,986.
+    110 advisories report exploitation; 22 say no fix yet. The daily job (`intel/jobs.py`) now fetches up to 60 new advisory pages
+    a day, live CVEs first, and reads them, so dated day-one copies build up. Not a ranking
+    feature, and not yet in the brief fact sheet (that needs a new brief prompt version).
+  - **Weekly summary** (`intel/weekly_facts.py`, `intel/weekly.py`, `edgewatch weekly`,
+    `/weekly`): facts computed by SQL, text by the chat model, then the grounding regexes and
+    the judge on the facts, with one rewrite. 2026-W46 (3 new edge KEV entries, 2 flagged on
+    day one): the first draft failed one check (a "90%" not in the facts), the rewrite
+    passed 23 judged claims; $0.002.
+  - **Responsible AI page** (`modeling/errors.py`, `rai.py`, `edgewatch rai-errors`,
+    `/responsible`): misses and false alarms on validation and live data with reason
+    classes, then fairness, calibration, monitoring, the change log, the brief review and the
+    language-model checks. Live (481 closed core CVEs): 13 of 32 exploited CVEs missed,
+    8 of them mainly because the vendor's past-year KEV history was below average.

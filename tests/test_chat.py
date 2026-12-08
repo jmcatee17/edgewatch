@@ -45,6 +45,26 @@ def test_get_cve(chat):
     json.dumps(c)                                 # everything serialisable
 
 
+def test_get_cve_carries_checked_advisory_fields(chat):
+    t = chat["tools"]
+    assert t.get_cve("CVE-2026-9000")["vendor_advisories"] is None
+    rows = [{"value": f"gw 1.{i}", "quote": f"gw 1.{i} is affected " + "x" * 300, "match": "exact"} for i in range(20)]
+    fields = {"is_advisory": True, "affected_versions": rows, "fixed_versions": [], "workarounds": [],
+              "exploitation": {"status": "exploited", "quote": "exploited in the wild", "match": "exact"},
+              "fix": {"status": "not_mentioned", "quote": "", "match": None}}
+    with chat["db"].connect() as conn:
+        conn.execute("INSERT INTO advisories (url, domain, cve_ids, vendor, status, title, text, method, fetched_at) "
+                     "VALUES ('https://acme/a', 'acme', '[\"CVE-2026-9000\"]', 'Acme', 'ok', 'T', 'x', 'http', "
+                     "'2026-07-10T00:00:00+00:00')")
+        conn.execute("INSERT INTO advisory_fields VALUES ('https://acme/a', '2026-07-10T00:00:00+00:00', 'm', 'af2', ?, "
+                     "'{}', 0.001, 'now')", (json.dumps(fields),))
+    adv = t.get_cve("CVE-2026-9000")["vendor_advisories"]
+    (page,) = adv["pages"]
+    expect(page, fetched="2026-07-10", vendor="Acme", exploitation={"status": "exploited", "quote": "exploited in the wild"})
+    assert len(page["affected_versions"]) == t.MAX_ADVISORY_ITEMS and "hindsight" in adv["note"]
+    assert max(len(i["quote"]) for i in page["affected_versions"]) == t.MAX_QUOTE_CHARS
+
+
 def test_search_cves(chat):
     t = chat["tools"]
     s = t.search_cves(vendor="acme", in_kev=True, limit=3)
@@ -219,20 +239,46 @@ def _answers(events: list[dict]) -> list[str]:
     return [i["content"][0]["text"] for i in done if i["type"] == "assistant_message"]
 
 
-def test_chatkit_server_roundtrip(chat):
+NEW_THREAD = {"type": "threads.create", "params": {"input": {
+    "content": [{"type": "input_text", "text": "About CVE-2026-9000?"}], "attachments": [], "inference_options": {}}}}
+
+
+def _server_with_judge(monkeypatch, unsupported: list[dict]):
+    """The ChatKit server with a fake agent model and a stub second-check judge."""
     from edgewatch.chat import server as srv
     importlib.reload(srv)
+
+    async def fake_judge(question, answer, calls, model=None):
+        return {"ok": not unsupported, "unsupported": unsupported, "checked": 2, "cost_usd": 0.0005}
+    monkeypatch.setattr(srv.judge, "ajudge", fake_judge)
     m = _fake_model([("tool", "get_cve", {"cve_id": "CVE-2026-9000"}), ("text", "CVE-2026-9000 is an Acme flaw.")])
-    req = {"type": "threads.create", "params": {"input": {"content": [{"type": "input_text", "text": "About CVE-2026-9000?"}],
-                                                          "attachments": [], "inference_options": {}}}}
-    events = _chatkit_events(srv.EdgeWatchChat(model=m), req)
+    return srv.EdgeWatchChat(model=m)
+
+
+def test_chatkit_server_roundtrip(chat, monkeypatch):
+    events = _chatkit_events(_server_with_judge(monkeypatch, []), NEW_THREAD)
     assert {"thread.created", "progress_update"} <= {e["type"] for e in events}
-    assert "http://t/cve/CVE-2026-9000" in _answers(events)[0]
+    (answer,) = _answers(events)                  # the second check passed: no note
+    assert "http://t/cve/CVE-2026-9000" in answer
     with chat["db"].connect() as conn:
         n_items = conn.execute("SELECT COUNT(*) FROM chatkit_items").fetchone()[0]
         thread = json.loads(conn.execute("SELECT data FROM chatkit_threads").fetchone()[0])
+        logged = json.loads(conn.execute("SELECT grounding FROM chat_turns").fetchone()[0])
     assert n_items == 2
     assert thread["title"].startswith("About CVE")
+    assert logged["judge_after"]["ok"] is True
+
+
+def test_chatkit_second_check_adds_a_note(chat, monkeypatch):
+    bad = [{"claim": "CVE-2026-9000 has CVSS 7.5", "problem": "get_cve gives 9.8"}]
+    events = _chatkit_events(_server_with_judge(monkeypatch, bad), NEW_THREAD)
+    answer, note = _answers(events)
+    assert "Acme flaw" in answer and note.startswith("**Second check.**")
+    assert "[CVE-2026-9000](http://t/cve/CVE-2026-9000) has CVSS 7.5: get_cve gives 9.8" in note
+    assert "Double-checking the figures" in [e.get("text") for e in events]
+    with chat["db"].connect() as conn:
+        g, cost = conn.execute("SELECT grounding, cost_usd FROM chat_turns").fetchone()
+    assert json.loads(g)["judge_after"]["unsupported"] == bad and cost >= 0.0005
 
 
 # ------------------------------------------------------------------ advisories and evaluation scoring

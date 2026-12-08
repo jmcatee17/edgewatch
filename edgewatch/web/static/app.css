@@ -271,3 +271,22 @@ footer a { color: var(--text-2); }
 .rv-help { color: var(--text-3); font-size: 11.5px; }
 .rv-form textarea { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 6px 8px; font: inherit; font-size: 12px; resize: vertical; }
 .rv-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* Weekly summary (weekly.js) */
+.wk-text { font-size: 13px; line-height: 1.6; color: var(--text); }
+.wk-text h3 { margin: 14px 0 4px; font-size: 11px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
+.wk-text h3:first-child { margin-top: 0; }
+.wk-text p { margin: 0 0 8px; }
+.wk-text ul { margin: 0 0 8px; padding-left: 18px; }
+.wk-pick { background: var(--panel); color: var(--text); border: 1px solid var(--line-strong); border-radius: 3px; padding: 4px 6px; font: inherit; font-size: 12px; margin-left: 6px; }
+.wk-sub { padding: 8px 12px 4px; font-size: 11px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
+
+/* Responsible AI (responsible.js) */
+.rai-scroll { max-height: 360px; }
+.rai-class { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.rai-class b { color: var(--text); font-weight: 600; }
+.rai-class .n { float: right; font-family: var(--mono, monospace); color: var(--text-2); }
+.rai-class p { margin: 4px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.5; }
+.rai-change ol { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.6; color: var(--text-2); }
+.rai-change li { margin-bottom: 6px; }
+.rai-yes { color: var(--ransom); }
