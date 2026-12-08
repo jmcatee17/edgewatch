@@ -120,6 +120,7 @@ flowchart LR
 edgewatch/
 ├── README.md                    setup, commands, troubleshooting
 ├── docs/ARCHITECTURE.md         this file
+├── docs/MODELS.md               encoders and LLMs vs classical models, and why lr-small
 ├── pyproject.toml               package, dependencies, extras ([dev], [encoder]), pytest config
 ├── .env.example                 configuration template (copy to .env)
 ├── scripts/first_run.sh         one-shot setup + full data load
@@ -543,6 +544,10 @@ when more than 10% of a split is `current_share`, and the dashboard shows a
 ---
 
 ## 11. Modeling
+
+For the reasoning behind these tracks (how the encoder and LLM differ from the classical
+models, how they were adapted, and why production uses lr-small), see
+[MODELS.md](MODELS.md). This section holds the implementation details.
 
 ### 11.1 The shared dataset (`modeling/data.py`)
 
