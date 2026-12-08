@@ -288,10 +288,18 @@ SQLite at `data/edgewatch.db`, opened through `db.connect()`:
 | `labels_version` | `build_labels` | Version of the label logic that built the current `labels` table |
 | `rag_index` | `rag build` | When the retrieval index was built, embedding model, chunk counts |
 | `chat_eval` | `chat-eval run` | Evaluation reports by split, ablation and model |
+| `chat_judge` | `chat-judge run`, `chat-judge redteam` | Misreading-set report per judge model; judge red-team report under `redteam:<model>` |
+| `fairness` | `fairness` | Subgroup recall, flag share and calibration for the frozen models |
+| `rai_errors` | `rai-errors` | Misses and false alarms with reason classes, validation and live (the Responsible AI page) |
+| `advisory_fields_report` | `advisory-fields extract\|report` | Quote-check pass rates per field; exploitation and fix counts |
 
 Part 2 tables: `advisories` (fetched vendor pages, by URL), `rag_chunks` + `rag_fts`
 (FTS5 mirror) for retrieval, `chat_turns` (every answer with tool calls, grounding and
 cost), `chatkit_threads` / `chatkit_items` (the chat panel's threads, as JSON).
+
+Part 3 tables: `advisory_fields` (one row per advisory URL: the page's `fetched_at`, model,
+`prompt_version`, the kept `fields` and the `dropped` ones as JSON, cost) and
+`weekly_summaries` (one row per ISO week: the facts, the text, its checks, model, cost).
 
 ### 6.2 Migrations
 
@@ -327,11 +335,15 @@ Each step is a function in `pipeline.py` and a CLI command. All are idempotent.
 | `step_cna_fallback` | `cna-fallback` | Swap fallback snapshots for the CNA's record (section 10.3) | ~1 min |
 | `step_epss` | `epss` | EPSS for edge CVEs at publication + 1..7 days | ~10 min first time |
 | `live_jobs.step_purge_chat` | (daily only) | Delete chat history older than `EDGEWATCH_CHAT_RETENTION_DAYS` (`retention.py`) | seconds |
+| `intel.jobs.step_advisories` | (daily only) | Fetch up to 60 new advisory pages (live CVEs first) and read them into quote-checked fields | minutes |
+| `intel.jobs.step_weekly` | (daily only) | Write and check the last full week's summary if it is not stored yet | ~30 s, once a week |
 | `daily` | `daily` | The scheduled job, below | minutes |
 
 **`daily` order:** `init_db` → `kev` → `update` (or `backfill` on first run) →
 `fill-gaps` → `labels` → `snapshots` (which runs `cna-fallback`) → `epss` →
-`live_jobs.daily_live` (`step_score_live` → `step_explain_live` → `step_purge_chat`).
+`live_jobs.daily_live` (`step_score_live` → `step_explain_live` → `step_purge_chat` →
+`intel.jobs.daily_intel`). The two Part 3 steps run only when `OPENAI_API_KEY` is set; a
+failure is recorded in `pipeline_runs` and does not stop the rest.
 Labels run before snapshots because labels decide which CVEs are in the sample.
 
 **Guard:** `step_snapshots` calls `ensure_current_labels()` first. If labels
@@ -936,6 +948,9 @@ the honest check of them):
 | `POST /api/feedback` | body: `kind` (brief, answer, score, other), `note`, `cve_id` | Store a problem report (201); listed on System health until resolved |
 | `GET /api/review` | | The brief spot-check sheet (`EDGEWATCH_REVIEW_SHEET`): day-one facts, hindsight kept apart, verdicts so far, summary |
 | `PUT /api/review/{cve_id}` | body: `accurate` (y, n or empty), `useful` (1–5), `notes` | Write one verdict into the sheet's REVIEW_ columns; returns the new summary |
+| `GET /api/cve/{cve_id}` | | One CVE: day-one facts, scores and ranks, brief, hindsight, and `vendor_advisories` (quote-checked fields with fetch dates) |
+| `GET /api/weekly` | `week` (e.g. `2026-W46`; default the latest) | A stored weekly summary: text, the facts it was written from, its checks; `weeks` lists every stored week |
+| `GET /api/responsible` | | Responsible AI evidence from stored reports: misses and false alarms with reasons, how the model could change, fairness gaps, calibration, monitoring checks, change log, brief review, chat, judge and advisory checks |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -949,6 +964,10 @@ Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 | `/brief` (also `/`) | `brief.html` | `brief.js` |
 | `/health` | `health.html` | `health.js` |
 | `/review` | `review.html` | `review.js` |
+| `/weekly` | `weekly.html` | `weekly.js` |
+| `/responsible` | `responsible.html` | `responsible.js` |
+| `/cve/{cve_id}` | `cve.html` | `cve.js` |
+| `/ask` | `ask.html` | ChatKit web component |
 
 Pages are server-rendered shells (navigation, header with KEV sync status);
 the JavaScript fetches `/api/*` and draws charts and tables.
@@ -999,6 +1018,21 @@ the populated range; tabular feature importance; selection-rule checklist; and a
 provisional banner when snapshot coverage is low. The validation/test toggle
 shows test only after a `--final` run.
 
+**Weekly summary (`weekly.js`):** the model's text (markdown rendered after escaping, CVE
+ids linked) with its check status, beside the facts it was written from: new edge KEV
+entries and the model's day-one view of each, what was flagged, trending vendors, live
+accuracy. A week picker shows earlier weeks.
+
+**Responsible AI (`responsible.js`):** a Live / Validation toggle over the error analysis
+(stat strip, miss reasons with what could help, missed CVEs with the features that pulled
+them down, false alarms with "KEV later" and "vendor says exploited"), then how the model
+could change, fairness and calibration, monitoring and the change log, and a table of every
+language-model check.
+
+**CVE page (`cve.js`):** the "Vendor advisory" panel lists each advisory read for the CVE:
+exploitation and fix status, fixed-in and affected versions, workarounds. Hovering a value
+shows the sentence it was read from; the fetch date is always shown.
+
 **Accessibility:** every chart has a table view ("Table" buttons) and an
 `aria-label`; color is never the only signal (labels, tags, icons).
 
@@ -1040,6 +1074,9 @@ shows test only after a `--final` run.
 | `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
 | `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation; `--split redteam` for the adversarial set |
 | `chat-judge` | `build\|run\|show\|redteam --model` | Part 2: the misreading set (regex checks vs the judge model on planted misreadings); `redteam`: can planted instructions fool the judge |
+| `rai-errors` | | Misses and false alarms of the production model with reason classes, validation and live (feeds `/responsible`) |
+| `advisory-fields` | `extract\|report --limit --concurrency --model` | Part 3: read fetched advisories into quote-checked fields; report pass rates |
+| `weekly` | `--week YYYY-MM-DD --model` | Part 3: write and check the weekly threat summary (default: last full week) |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1179,6 +1216,8 @@ instructions require hindsight to be labelled. `explain_score` refits lr-small o
 train split (deterministic, ~3 s, cached) and reports each feature's log-odds
 contribution relative to the average core edge CVE in training, so features every edge
 CVE shares explain nothing. Its probability matches the stored live score exactly.
+`get_cve` also returns `vendor_advisories`: the quote-checked fields read from each of the
+CVE's advisory pages (Part 3), with the fetch date and a note that they are hindsight.
 
 **Retrieval (`chat/rag.py`).** Chunks of about 1,200 characters from five sources: CVE
 day-one descriptions (3,051 core CVEs), KEV entries (~1,800), briefs, README and this
@@ -1194,8 +1233,9 @@ references (≈2,300 URLs; Juniper, Cisco, Fortinet and F5 are most of them); CI
 GitHub and third-party write-ups are excluded. robots.txt is honoured, requests to a domain
 are spaced, text is extracted with trafilatura, and JavaScript-rendered portals fall back to
 headless Chromium. Order: live CVEs first, then CVEs that reached KEV, newest first.
-Advisory text is retrieval material only, never a model feature (it is published after the
-CVE and edited later).
+Advisory text is retrieval material and the source of the Part 3 advisory fields, never a
+ranking feature (it is published after the CVE and edited later). 2,120 pages fetched from
+46 domains as of 2026-12-08.
 
 **Grounding (`chat/grounding.py`).** Regex checks, deliberately conservative:
 `unknown_cve` (an id no tool returned), `unsupported_number` (a percentage or probability

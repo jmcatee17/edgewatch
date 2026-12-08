@@ -20,7 +20,7 @@ All inputs are public. Nothing about the user or any organisation is collected.
 | CVE Program (cvelistV5) | CNA records: the text and affected products as the vendor filed them | GitHub release archive | CVE Program terms of use (attribution to the CVE Program). |
 | CISA KEV | Known Exploited Vulnerabilities catalog: the labels | JSON feed, daily | US government work, public. |
 | FIRST EPSS | Exploit Prediction Scoring System score on (or up to 7 days after) publication | EPSS API, daily | Free to use; FIRST asks for citation. |
-| Vendor advisories | Pages linked from core edge CVEs' references (1,349 fetched from 18 vendors) | One fetch per URL, robots.txt honoured, rate-limited | Vendor copyright. Used only for retrieval: Ask EdgeWatch quotes short passages with a link to the source. |
+| Vendor advisories | Pages linked from core edge CVEs' references (2,120 fetched from 46 domains as of 2026-12-08; up to 60 more a day) | One fetch per URL, robots.txt honoured, rate-limited | Vendor copyright. Used for retrieval (Ask EdgeWatch quotes short passages with a link to the source) and for the Part 3 advisory fields, each stored with a short quote and the fetch date. Never a ranking feature. |
 
 ## Composition
 

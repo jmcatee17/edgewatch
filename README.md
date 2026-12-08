@@ -51,6 +51,8 @@ Then open **http://127.0.0.1:8000** in your browser.
 | Threat landscape | http://127.0.0.1:8000/landscape |
 | System health (checks, model changes, problem reports) | http://127.0.0.1:8000/health |
 | Brief review (judge each machine-written brief) | http://127.0.0.1:8000/review |
+| Weekly summary (what changed for edge devices) | http://127.0.0.1:8000/weekly |
+| Responsible AI (misses, false alarms, every check) | http://127.0.0.1:8000/responsible |
 | Ask EdgeWatch (chat) | http://127.0.0.1:8000/ask |
 | API reference (interactive) | http://127.0.0.1:8000/docs |
 

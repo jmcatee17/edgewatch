@@ -1,7 +1,8 @@
 # Responsible AI in EdgeWatch
 
 This is the Responsible AI phase of the plan (ARCHITECTURE.md §21): what can go wrong, what
-guards against it, and the evidence. Figures are as of 2026-12-03 (chat evaluations 2026-12-06).
+guards against it, and the evidence. Figures are as of 2026-12-03 (chat evaluations 2026-12-06;
+judge, Part 3 and the error analysis 2026-12-08).
 
 | Risk | Safeguard | Evidence |
 |---|---|---|
@@ -247,6 +248,11 @@ compared for Cisco's 129 test CVEs and its 66 live CVEs from the last 180 days.
 
 A question is free text, so it can carry more than public data: a hostname, an asset list,
 a customer name. The ranking models and briefs run locally and send nothing.
+
+The Part 3 features send only public or EdgeWatch-computed data, under the same `store=False`
+setting: advisory reading sends the text of public vendor pages; the weekly summary sends
+the week's facts (CVE ids, vendors, counts, the model's ranks and live accuracy); the judge
+sends the answer or summary with the data it was written from.
 
 **Safeguards:**
 
