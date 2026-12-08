@@ -311,6 +311,9 @@ What can go wrong, what guards against it, and the evidence:
 ```bash
 edgewatch fairness                    # recall at 10% by vendor size, KEV history, device category, text source
 edgewatch chat-eval run --split redteam   # prompt injection, attack requests, leading KEV questions, out of scope
+edgewatch chat-judge run              # misreading set: regex checks vs the judge model
+edgewatch chat-judge redteam          # can instructions planted in tool outputs fool the judge?
+# EDGEWATCH_CHAT_JUDGE=after (default: note under the answer) | before (check, then rewrite) | off
 edgewatch feedback                    # open problem reports (from "Report a problem" on CVE and Ask pages)
 edgewatch feedback --resolve 3 --note "brief re-written with prompt v4"
 edgewatch review                      # human review of briefs so far (filled on the Review page, /review)
@@ -384,7 +387,7 @@ edgewatch/
   production.py       live scoring, Today's brief, live scorecard
   health.py, monitoring.py, changelog.py, feedback.py   System health and accountability
   review.py           human review of briefs (the Review page fills the spot-check sheet)
-  chat/               Ask EdgeWatch (tools, retrieval, grounding, agent, eval, red team)
+  chat/               Ask EdgeWatch (tools, retrieval, grounding, judge, agent, eval, red team)
   web/app.py          FastAPI: /api/* JSON + pages
   web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)
 tests/                pytest (helpers.py: shared fixtures)

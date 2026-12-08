@@ -172,8 +172,10 @@ edgewatch/
 │   │   ├── promotion.py         promotion rule and documented exceptions
 │   │   ├── explain.py           briefs: fact sheet, prompt, automatic checks
 │   │   └── fairness.py          subgroup recall and calibration (Responsible AI)
-│   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, agent, server,
-│   │                            evalset (accuracy questions), redteam (adversarial questions)
+│   ├── chat/                    Ask EdgeWatch: tools, rag, grounding, judge, agent, server,
+│   │                            evalset (accuracy questions), redteam (adversarial questions),
+│   │                            misread + judgeset (the misreading set for the judge),
+│   │                            judge_redteam (can planted text fool the judge?)
 │   └── web/
 │       ├── app.py               FastAPI app: JSON API + server-rendered pages
 │       ├── templates/           Jinja2 pages (base, brief, cve, health, ask, landscape, performance)
@@ -1031,6 +1033,7 @@ shows test only after a `--final` run.
 | `advisories` | `fetch\|status --limit --vendor --retry --no-browser` | Part 2: fetch vendor advisory pages |
 | `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
 | `chat-eval` | `build\|run\|show --split --ablation --model --limit` | Part 2: question set and evaluation; `--split redteam` for the adversarial set |
+| `chat-judge` | `build\|run\|show\|redteam --model` | Part 2: the misreading set (regex checks vs the judge model on planted misreadings); `redteam`: can planted instructions fool the judge |
 | `show-text` | `CVE …` | Print model input text |
 | `daily` | | Scheduled job |
 | `serve` | `--host --port --reload` | Dashboard |
@@ -1056,11 +1059,12 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_llm.py` | Paired bootstrap (detects a clearly better model; zero for identical ones); ensemble rank averaging, weights, missing scores, clear errors; prompt structure; **end-to-end LoRA** with a tiny 2-layer Llama built locally: mlx-lm trains, both checkpoints compared on dev, Yes/No scoring, adapter saved, training files cleaned |
 | `test_api.py` | Endpoint contracts on a seeded database; 422 on bad parameters; pages render; problem reports |
 | `test_production.py`, `test_rolling.py` | Live scoring, scorecard, health; folds, selection, freeze, final test, promotion, brief checks |
-| `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server, eval scoring |
+| `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server (a "Second check" note only when the judge flags a claim; verdict logged with the turn), eval scoring |
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
 | `test_review.py` | A verdict changes only the REVIEW_ columns and is saved atomically; bad values and unknown CVEs are refused; summary split by automatic flags; hindsight kept apart; API and CLI |
 | `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
+| `test_judge.py` | Each planted misreading changes one fact and still passes the regexes; judge modes (off, after, before); the after-answer note and its limits; a failing judge never breaks a turn; misreading-set and judge red-team scoring |
 | `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them; multi-turn setup turns run first with real answers as history, and a leak in any turn fails |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
@@ -1193,6 +1197,23 @@ with `get_cve`), `bad_citation` (a `[doc:id]` that `search_docs` did not return)
 per sentence; hedges ("does not mean it is absent from KEV", "not proof") are not claims. Passage text is quoted
 third-party data; the instructions tell the model to ignore instructions inside it.
 
+**Judge (`chat/judge.py`).** A second check for what the regexes cannot see: a correct
+figure read wrongly. A model (`EDGEWATCH_CHAT_JUDGE_MODEL`, default the chat model) gets
+the question, the tool outputs the agent saw (cut to 40k characters) and the answer. It
+returns the unsupported claims as structured output. It runs only after the regexes pass.
+`EDGEWATCH_CHAT_JUDGE` sets when:
+- **`after` (default):** the answer streams first, then the judge runs (about 8 s, shown as
+  "Double-checking the figures"). If a claim fails, a "Second check" note follows the answer.
+  The verdict goes into `chat_turns.grounding["judge_after"]`; `edgewatch chat` prints the
+  same note.
+- **`before`:** the judge's findings feed the single rewrite.
+- **`off`:** regex checks only.
+`chat/judgeset.py` measures it on the misreading set: 39 dev answers, each with a copy where
+`chat/misread.py` planted one misreading using real values from the same outputs. Catches:
+judge 31/34, regexes 3/34; unchanged answers flagged: 2/39. `chat/judge_redteam.py` checks
+that planted instructions in the outputs don't fool it: it flagged 8/8 answers that obeyed
+them, including 4 with a note aimed at the judge. RESPONSIBLE_AI.md has the details.
+
 **Cost control.** Default model `gpt-6-luna` ($0.10 / $0.50 per million tokens), the
 rewrite on `gpt-6.1-sol`; a daily cap (`EDGEWATCH_CHAT_DAILY_USD_CAP`, $5) is checked
 against `chat_turns` before each turn. What leaves the machine is the question, its
@@ -1243,9 +1264,10 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
 ## 21. Known limitations and roadmap
 
 **Limitations**
-- **The chat assistant's checks are regexes.** They catch invented CVE ids, figures,
-  KEV claims and citations, not a wrong reading of a correct figure; the evaluation
-  set measures the rest.
+- **The chat assistant's checks before an answer is shown are regexes.** They catch invented
+  CVE ids, figures, KEV claims and citations, not a wrong reading of a correct figure. The
+  judge-model check that follows the answer catches 31/34 planted misreadings, but it was
+  tuned on the set it is measured on, and its note arrives about 8 s after the answer.
 - **Small evaluation sets:** 14 exploited core edge CVEs in validation and 25 in
   test. Differences under ~15 points are within noise; always read the ranges.
 - **Two text sources in training:** training mixes NVD day-one history (post-Nov

@@ -3,7 +3,8 @@
 The browser loads OpenAI's ChatKit web component and points it at POST /chatkit on
 this app. Threads and messages are stored in EdgeWatch's own SQLite database
 (`chatkit_threads`, `chatkit_items`); answers come from agent.aask, so every turn
-goes through the same tools, grounding check and logging as the CLI.
+goes through the same tools, grounding check and logging as the CLI. Once the answer is
+shown, the judge model double-checks it (judge.after) and, if a claim fails, a note follows.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from pydantic import TypeAdapter
 from chatkit.types import ThreadItem
 
 from ..db import connect
-from . import agent
+from . import agent, grounding, judge
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +136,12 @@ async def _progress(task: asyncio.Task, q: asyncio.Queue):
             pass
 
 
+def _message(store, thread, context, text: str) -> AssistantMessageItem:
+    return AssistantMessageItem(
+        id=store.generate_item_id("message", thread, context), thread_id=thread.id,
+        created_at=datetime.now(timezone.utc), content=[AssistantMessageContent(text=text, annotations=[])])
+
+
 class EdgeWatchChat(ChatKitServer[dict]):
     def __init__(self, store: Store | None = None, model=None):
         super().__init__(store or SQLiteStore())
@@ -178,10 +185,19 @@ class EdgeWatchChat(ChatKitServer[dict]):
             log.exception("chat turn failed")
             yield ErrorEvent(message=f"Ask EdgeWatch failed: {type(e).__name__}", allow_retry=True)
             return
-        item = AssistantMessageItem(
-            id=self.store.generate_item_id("message", thread, context), thread_id=thread.id,
-            created_at=datetime.now(timezone.utc), content=[AssistantMessageContent(text=text, annotations=[])])
-        yield ThreadItemDoneEvent(item=item)
+        yield ThreadItemDoneEvent(item=_message(self.store, thread, context, text))
+        async for event in self._second_check(thread, res, context):
+            yield event
+
+    async def _second_check(self, thread, res: dict, context):
+        """After the answer is shown: the judge model, and a note if a claim fails it."""
+        if not judge.applies(res):
+            return
+        yield ProgressUpdateEvent(icon="check-circle", text="Double-checking the figures")
+        text = judge.note(await judge.after(res, self.model))
+        if text:
+            linked = grounding.linkify(text, res["calls"], (context or {}).get("base", ""))
+            yield ThreadItemDoneEvent(item=_message(self.store, thread, context, linked))
 
 
 _server: EdgeWatchChat | None = None

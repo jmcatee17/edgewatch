@@ -149,7 +149,9 @@ From `edgewatch fairness`; details in [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md#2-ve
 - **Ask EdgeWatch.**
   - An OpenAI model (EDGEWATCH_CHAT_MODEL) answers through read-only tools and retrieval.
   - Answers are grounding-checked and rewritten once if a check fails, and it runs under a
-    daily cost cap.
+    daily cost cap. A judge model then double-checks each answer after it is shown and adds a
+    note if a claim fails. It catches 31/34 planted misreadings that the regexes miss, and 8/8
+    answers that obey planted instructions (RESPONSIBLE_AI.md).
   - The question, its thread and the public data the tools return are sent to OpenAI with
     `store=False`. Local chat history is deleted after 90 days (RESPONSIBLE_AI.md §7).
   - Evaluated on 60 accuracy questions and a 22-question red-team set (RESPONSIBLE_AI.md §4).

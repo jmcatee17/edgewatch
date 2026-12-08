@@ -139,6 +139,10 @@ def _assistant(sub) -> None:
     ce.add_argument("--ablation", choices=["full", "no_rag", "no_rewrite"], default="full")
     ce.add_argument("--model")
     ce.add_argument("--limit", type=int)
+    cj = sub.add_parser("chat-judge", help="Part 2: build or run the misreading set that measures the judge-model check")
+    cj.add_argument("action", choices=["build", "run", "show", "redteam"],
+                    help="redteam: can instructions planted in tool outputs fool the judge?")
+    cj.add_argument("--model", help="judge model (default EDGEWATCH_CHAT_JUDGE_MODEL)")
 
 
 def _other(sub) -> None:

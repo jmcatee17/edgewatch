@@ -219,20 +219,46 @@ def _answers(events: list[dict]) -> list[str]:
     return [i["content"][0]["text"] for i in done if i["type"] == "assistant_message"]
 
 
-def test_chatkit_server_roundtrip(chat):
+NEW_THREAD = {"type": "threads.create", "params": {"input": {
+    "content": [{"type": "input_text", "text": "About CVE-2026-9000?"}], "attachments": [], "inference_options": {}}}}
+
+
+def _server_with_judge(monkeypatch, unsupported: list[dict]):
+    """The ChatKit server with a fake agent model and a stub second-check judge."""
     from edgewatch.chat import server as srv
     importlib.reload(srv)
+
+    async def fake_judge(question, answer, calls, model=None):
+        return {"ok": not unsupported, "unsupported": unsupported, "checked": 2, "cost_usd": 0.0005}
+    monkeypatch.setattr(srv.judge, "ajudge", fake_judge)
     m = _fake_model([("tool", "get_cve", {"cve_id": "CVE-2026-9000"}), ("text", "CVE-2026-9000 is an Acme flaw.")])
-    req = {"type": "threads.create", "params": {"input": {"content": [{"type": "input_text", "text": "About CVE-2026-9000?"}],
-                                                          "attachments": [], "inference_options": {}}}}
-    events = _chatkit_events(srv.EdgeWatchChat(model=m), req)
+    return srv.EdgeWatchChat(model=m)
+
+
+def test_chatkit_server_roundtrip(chat, monkeypatch):
+    events = _chatkit_events(_server_with_judge(monkeypatch, []), NEW_THREAD)
     assert {"thread.created", "progress_update"} <= {e["type"] for e in events}
-    assert "http://t/cve/CVE-2026-9000" in _answers(events)[0]
+    (answer,) = _answers(events)                  # the second check passed: no note
+    assert "http://t/cve/CVE-2026-9000" in answer
     with chat["db"].connect() as conn:
         n_items = conn.execute("SELECT COUNT(*) FROM chatkit_items").fetchone()[0]
         thread = json.loads(conn.execute("SELECT data FROM chatkit_threads").fetchone()[0])
+        logged = json.loads(conn.execute("SELECT grounding FROM chat_turns").fetchone()[0])
     assert n_items == 2
     assert thread["title"].startswith("About CVE")
+    assert logged["judge_after"]["ok"] is True
+
+
+def test_chatkit_second_check_adds_a_note(chat, monkeypatch):
+    bad = [{"claim": "CVE-2026-9000 has CVSS 7.5", "problem": "get_cve gives 9.8"}]
+    events = _chatkit_events(_server_with_judge(monkeypatch, bad), NEW_THREAD)
+    answer, note = _answers(events)
+    assert "Acme flaw" in answer and note.startswith("**Second check.**")
+    assert "[CVE-2026-9000](http://t/cve/CVE-2026-9000) has CVSS 7.5: get_cve gives 9.8" in note
+    assert "Double-checking the figures" in [e.get("text") for e in events]
+    with chat["db"].connect() as conn:
+        g, cost = conn.execute("SELECT grounding, cost_usd FROM chat_turns").fetchone()
+    assert json.loads(g)["judge_after"]["unsupported"] == bad and cost >= 0.0005
 
 
 # ------------------------------------------------------------------ advisories and evaluation scoring

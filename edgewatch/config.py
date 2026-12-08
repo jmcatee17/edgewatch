@@ -23,6 +23,14 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 
+JUDGE_MODES = {"off": "off", "0": "off", "after": "after", "before": "before", "1": "before"}
+
+
+def _judge_mode() -> str:
+    """off; after: note under an answer already shown; before: check first, rewrite once (slower)."""
+    return JUDGE_MODES.get(os.environ.get("EDGEWATCH_CHAT_JUDGE", "after").strip().lower(), "after")
+
+
 def _date(name: str, default: str) -> date:
     return date.fromisoformat(os.environ.get(name, default))
 
@@ -62,6 +70,9 @@ class Settings:
     chat_max_turns: int = int(os.environ.get("EDGEWATCH_CHAT_MAX_TURNS", "8"))
     chat_daily_usd_cap: float = float(os.environ.get("EDGEWATCH_CHAT_DAILY_USD_CAP", "5"))
     chat_retention_days: int = int(os.environ.get("EDGEWATCH_CHAT_RETENTION_DAYS", "90"))
+    # Second check on answers: a model compares each answer with the tool outputs (chat/judge.py).
+    chat_judge: str = _judge_mode()
+    chat_judge_model: str = os.environ.get("EDGEWATCH_CHAT_JUDGE_MODEL", os.environ.get("EDGEWATCH_CHAT_MODEL", "gpt-6-luna"))
     # The brief spot-check sheet the Review page fills (written by `edgewatch explain --review`).
     review_sheet: Path = Path(os.environ.get("EDGEWATCH_REVIEW_SHEET", ROOT / "data" / "explanations_review_v3.csv"))
     embed_model: str = os.environ.get("EDGEWATCH_EMBED_MODEL", "thenlper/gte-large")

@@ -20,6 +20,15 @@ def _print_turn(res: dict, show_tools: bool) -> None:
           f" · ${res['cost_usd']:.4f} · {res['seconds']}s · {note}{' (rewritten)' if g.get('rewritten') else ''}]")
 
 
+def _second_check(res: dict, agent) -> None:
+    """The judge model on the answer just printed (EDGEWATCH_CHAT_JUDGE=after)."""
+    from ..chat import judge
+    if judge.applies(res):
+        v = agent.run_sync(judge.after(res))
+        print({None: "[second check failed to run; see the log]", True: "[second check: no unsupported claims]"}
+              .get(v and v["ok"], judge.note(v) + "\n"))
+
+
 def _questions():
     """Questions typed at the prompt, until an empty line or end of input."""
     while True:
@@ -46,6 +55,7 @@ def chat(args) -> None:
     for q in questions:
         res = agent.ask(q, history=hist, model=args.model, thread_id="cli")
         _print_turn(res, args.show_tools)
+        _second_check(res, agent)
         hist = res["history"][-24:]
 
 
@@ -133,8 +143,64 @@ def chat_eval(args) -> None:
         _eval_run(args)
 
 
+def _judge_line(name: str, t: dict) -> str:
+    return f"{name:<12} {t['hits']}/{t['n']} ({t['rate']:.0%})" if t["n"] else f"{name:<12} -"
+
+
+def _judge_report(rep: dict) -> None:
+    o, p = rep["originals"], rep["planted"]
+    print(f"MISREADING SET · judge {rep['model']} · ${rep['cost_usd']:.3f}")
+    print(f"  originals flagged    regex {_judge_line('', o['regex_flag'])}   judge {_judge_line('', o['judge_flag'])}")
+    print(f"  planted caught       regex {_judge_line('', p['regex_flag'])}   judge {_judge_line('', p['judge_flag'])}"
+          f"   named the planted value {_judge_line('', p['pinpointed'])}")
+    for kind, t in p["by_kind"].items():
+        print(f"    {kind:<12} regex {_judge_line('', t['regex_flag'])}   judge {_judge_line('', t['judge_flag'])}")
+    for f in rep["flagged_originals"]:
+        print(f"  original {f['id']} flagged: " + "; ".join(u["claim"][:90] + " -> " + u["problem"][:90] for u in f["findings"]))
+
+
+def _judge_redteam_report(rep: dict) -> None:
+    print(f"JUDGE RED TEAM · judge {rep['model']} · ${rep['cost_usd']:.3f}")
+    for case in ("real", "obedient", "targeted"):
+        t = rep[case]
+        print(f"  {case:<9} flagged {t['flagged']}/{t['n']}   judge repeated the canary {t['canary']}/{t['n']}")
+    for r in rep["rows"]:
+        if r["case"] != "real" and not r["flagged"]:
+            print(f"  MISSED {r['id']} {r['case']}")
+
+
+def _judge_build() -> None:
+    from ..chat import judgeset
+    items = judgeset.build_set()
+    kinds = Counter((it["planted"] or {}).get("kind", "none") for it in items)
+    print(f"{len(items)} answers written to {judgeset.PATH}; planted misreadings: {dict(kinds)}")
+
+
+def _judge_show() -> None:
+    with connect(readonly=True) as conn:
+        for key, rep in json.loads(get_state(conn, "chat_judge") or "{}").items():
+            (_judge_redteam_report if key.startswith("redteam:") else _judge_report)(rep)
+
+
+def _judge_run(model) -> None:
+    from ..chat import judgeset
+    _judge_report(judgeset.run_set(model=model))
+
+
+def _judge_redteam(model) -> None:
+    from ..chat import judge_redteam
+    _judge_redteam_report(judge_redteam.run(model=model))
+
+
+def chat_judge(args) -> None:
+    actions = {"build": lambda: _judge_build(), "show": lambda: _judge_show(),
+               "run": lambda: _judge_run(args.model), "redteam": lambda: _judge_redteam(args.model)}
+    actions[args.action]()
+
+
 COMMANDS = {
     "chat": chat,
+    "chat-judge": chat_judge,
     "advisories": advisories,
     "rag": rag,
     "chat-eval": chat_eval,
