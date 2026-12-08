@@ -36,7 +36,8 @@ CHUNK_CHARS = 1200
 OVERLAP = 150
 RRF_K = 60
 SOURCE_TYPES = ("cve", "kev", "brief", "doc", "advisory")
-DOC_FILES = ("README.md", "docs/ARCHITECTURE.md", "docs/MODEL_CARD.md", "docs/DATASHEET.md", "docs/RESPONSIBLE_AI.md")
+DOC_FILES = ("README.md", "docs/ARCHITECTURE.md", "docs/MODEL_CARD.md", "docs/DATASHEET.md", "docs/RESPONSIBLE_AI.md",
+             "docs/MODELS.md")
 
 
 # ------------------------------------------------------------------ embedders

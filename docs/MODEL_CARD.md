@@ -97,6 +97,9 @@ indistinguishable. Live, lr-small has done better since EPSS changed scale (next
 
 ## How lr-small became the active model
 
+Why a 12-feature logistic regression rather than the fine-tuned ModernBERT encoder or the
+Llama LoRA classifier: [MODELS.md](MODELS.md) §8.
+
 1. **Initial selection (2026-11-09).** The pre-registered rule required a learned model to
    beat EPSS on a paired check over the rolling folds. None did, so EPSS went to production
    and lr-small to shadow.

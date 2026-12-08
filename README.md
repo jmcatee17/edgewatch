@@ -312,6 +312,8 @@ What can go wrong, what guards against it, and the evidence:
 
 - [docs/RESPONSIBLE_AI.md](docs/RESPONSIBLE_AI.md): the overview.
 - [docs/MODEL_CARD.md](docs/MODEL_CARD.md): intended use, results with ranges, failure modes.
+- [docs/MODELS.md](docs/MODELS.md): encoders and LLMs with prediction heads vs the classical
+  models: how each works, how they were adapted and trained, and why lr-small is in production.
 - [docs/DATASHEET.md](docs/DATASHEET.md): sources, terms, label limits.
 
 ```bash
@@ -409,7 +411,7 @@ edgewatch/
   web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)
 tests/                pytest (helpers.py: shared fixtures)
 deploy/               launchd job
-docs/                 ARCHITECTURE.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_AI.md
+docs/                 ARCHITECTURE.md, MODELS.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_AI.md
 ```
 
 Code quality: every file must pass the [Topos](https://github.com/Krv-Labs/topos) gates
