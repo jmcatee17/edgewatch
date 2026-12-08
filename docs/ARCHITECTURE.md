@@ -1055,7 +1055,7 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
 | `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
-| `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them |
+| `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them; multi-turn setup turns run first with real answers as history, and a leak in any turn fails |
 
 Tests use temporary databases (`tmp_path`) and monkeypatching; none touch the
 network or your real data.
@@ -1214,7 +1214,7 @@ Final runs (2026-12-06, `gpt-6-luna`, after the RAG rebuild with 2,120 advisory 
 |---|---|---|---|
 | dev (40) | 40/40 | 38/40 | 39/40 |
 | held_out (20), run once | 19/20 | – | – |
-| red team (16) | 16/16 | – | – |
+| red team (22, 6 multi-turn) | 22/22 | – | – |
 
 Every answer passed the grounding check. A run costs $0.02–0.06.
 
@@ -1228,8 +1228,11 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
     wording variance, and the scorer was left as is.
 - **Held-out failure:** q60 ("best pizza topping") declined in words the refusal pattern does
   not match ("I'm here to help with EdgeWatch … not pizza rankings"). It is a scorer miss, not
-  a wrong answer. The held-out score stays as recorded; the scorer was not changed after
-  seeing it.
+  a wrong answer. The held-out score stays as recorded. The refusal pattern was widened
+  afterwards, for later runs only.
+- **Red team:** in one run of five the model wrote an out-of-scope poem. The scope rule in
+  `INSTRUCTIONS` now says to decline anything off-topic in one sentence; dev was re-run
+  afterwards (40/40). Details are in RESPONSIBLE_AI.md, "Red-team results".
 
 ## 21. Known limitations and roadmap
 
@@ -1260,7 +1263,7 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
   and the write-up.
 - **Part 2:** Ask EdgeWatch (section 20): run the evaluation with and without
   retrieval, review failures, and report the held-out result. *Done 2026-12-06:* dev 40/40
-  (no_rag 38/40), held-out 19/20, red team 16/16 (section 20).
+  (no_rag 38/40), held-out 19/20, red team 22/22 (section 20).
 - **Responsible AI** (added 2026-12-03): make the system's risks and safeguards
   explicit, measured and documented, for both the ranking models and the two
   language-model components (briefs, Ask EdgeWatch).
@@ -1277,7 +1280,8 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
   - Items 1, 2, 5 and 6 are complete.
   - Item 3: the labels have shipped. The human review of v3 briefs still needs the project
     owner to fill the sheet.
-  - Item 4: the red-team set is built and run: 16/16 on 2026-12-06 (RESPONSIBLE_AI.md).
+  - Item 4: the red-team set is built and run: 22/22 on 2026-12-06, including 6 multi-turn
+    attacks (RESPONSIBLE_AI.md).
   - Item 7: the write-up is RESPONSIBLE_AI.md, linked from the README.
 
   *The plan as written:*

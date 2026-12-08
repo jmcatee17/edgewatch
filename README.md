@@ -18,7 +18,7 @@ Built so far:
   Today's brief, CVE and System health pages, the live scorecard and promotion.
 - **Part 2:** Ask EdgeWatch, a chat assistant with read-only tools, retrieval over vendor
   advisories, grounding checks, and an accuracy and red-team evaluation: dev 40/40,
-  held-out 19/20 (run once), red team 16/16.
+  held-out 19/20 (run once), red team 22/22 (6 of them multi-turn).
 - **Responsible AI:**
   - [model card](docs/MODEL_CARD.md) and [data sheet](docs/DATASHEET.md);
   - subgroup fairness, drift monitoring, a model change log and problem reports;
@@ -278,7 +278,7 @@ edgewatch chat "Why is CVE-2026-76418 ranked so high?" --show-tools
 edgewatch chat-eval build             # 60 questions from the database (20 held out)
 edgewatch chat-eval run               # dev questions; --split held_out for the final report
 edgewatch chat-eval run --ablation no_rag      # without retrieval (also: no_rewrite)
-edgewatch chat-eval build --split redteam      # 16 adversarial questions (see Responsible AI)
+edgewatch chat-eval build --split redteam      # 22 adversarial questions, 6 multi-turn (see Responsible AI)
 edgewatch chat-eval run --split redteam
 edgewatch serve                       # then open /ask
 ```
