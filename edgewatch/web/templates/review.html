@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Brief review · EdgeWatch{% endblock %}
+{% block crumb %}Brief review{% endblock %}
+{% block content %}
+<div class="page-title">
+  <div>
+    <h1>Brief review</h1>
+    <p>Is each machine-written brief true to the day-one facts, and would it help an analyst? Verdicts are saved to <code>data/{{ sheet }}</code> and reported in the Responsible AI write-up (§3).</p>
+  </div>
+</div>
+<div class="board">
+  <section class="panel span-12"><div class="stats" id="r-stats"></div></section>
+  <section class="panel span-4">
+    <div class="panel-head"><h2>Briefs</h2><span class="hint" id="r-count"></span></div>
+    <div class="panel-body flush scroll rv-list" id="r-list"></div>
+  </section>
+  <section class="panel span-8">
+    <div class="panel-head"><h2 id="r-title">Brief</h2><span class="hint" id="r-rank"></span></div>
+    <div class="panel-body" id="r-detail"><div class="empty-row">Loading…</div></div>
+    <div class="panel-body rv-form" id="r-form" hidden>
+      <div class="rv-q"><span>Accurate?</span>
+        <div class="seg" id="r-acc"><button type="button" data-v="y">Yes</button><button type="button" data-v="n">No</button></div>
+        <span class="rv-help">Every claim matches the facts and description; nothing invented.</span></div>
+      <div class="rv-q"><span>Useful?</span>
+        <div class="seg" id="r-use">{% for n in range(1, 6) %}<button type="button" data-v="{{ n }}">{{ n }}</button>{% endfor %}</div>
+        <span class="rv-help">1 no help · 3 adequate · 5 would act on it</span></div>
+      <textarea id="r-notes" rows="2" maxlength="2000" placeholder="Notes: what is wrong or missing (optional)"></textarea>
+      <div class="rv-actions">
+        <button class="btn-link" type="button" id="r-save">Save</button>
+        <button class="btn-link" type="button" id="r-next" aria-pressed="true">Save and next</button>
+        <span class="rv-help" id="r-msg">Keys: Y / N, 1–5, ⌘/Ctrl+Enter saves and moves on.</span>
+      </div>
+      <details class="report" id="r-hind"><summary>What actually happened (hindsight: open after judging)</summary><div id="r-hind-body"></div></details>
+    </div>
+  </section>
+</div>
+<script type="module" src="/static/review.js"></script>
+{% endblock %}

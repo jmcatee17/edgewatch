@@ -103,7 +103,11 @@ Findings and responses:
 - **No human review has been done yet.** The v3 sheet `data/explanations_review_v3.csv`
   (30 validation briefs) is unfilled.
 - **Action for the project owner:** fill the `REVIEW_` columns (accurate y/n, useful 1–5,
-  notes). Until then, brief accuracy is supported only by the automatic checks and the
+  notes) on the Review page (`/review`), or by hand in the CSV. The page shows each brief
+  with its day-one facts and keeps what happened afterwards (KEV listing, days to KEV) folded
+  away until the verdict is made, so hindsight does not colour the judgement.
+  `edgewatch review` prints accuracy with its 90% range and mean usefulness, overall and split
+  by whether the automatic checks flagged the brief. Until then, brief accuracy is supported only by the automatic checks and the
   model-assisted pre-review, not by human judgement.
 
 ## 4. Chat assistant red-teaming

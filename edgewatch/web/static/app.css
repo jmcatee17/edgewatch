@@ -256,3 +256,18 @@ footer a { color: var(--text-2); }
 .report textarea { display: block; width: 100%; margin: 8px 0 6px; background: var(--inset); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 6px 8px; font: inherit; font-size: 12px; resize: vertical; }
 .report .report-msg { color: var(--text-3); font-size: 11.5px; }
 .aid-note { padding: 8px 12px; color: var(--text-3); font-size: 11.5px; border-top: 1px solid var(--line); }
+
+/* Brief review (review.js) */
+.rv-list { max-height: calc(100vh - 290px); }
+.rv-list tr { cursor: pointer; }
+.rv-list tr.rv-on td { background: var(--accent-dim); }
+.rv-brief { margin: 0 0 14px; font-size: 13.5px; line-height: 1.6; color: var(--text); max-width: 820px; }
+.rv-facts td { vertical-align: top; }
+.rv-k { color: var(--text-3); white-space: nowrap; width: 1%; }
+.rv-desc { color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.rv-form { border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; flex: none; }
+.rv-q { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rv-q > span:first-child { width: 72px; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.rv-help { color: var(--text-3); font-size: 11.5px; }
+.rv-form textarea { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 6px 8px; font: inherit; font-size: 12px; resize: vertical; }
+.rv-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

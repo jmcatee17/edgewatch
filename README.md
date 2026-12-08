@@ -46,6 +46,7 @@ Then open **http://127.0.0.1:8000** in your browser.
 | Model performance | http://127.0.0.1:8000/performance |
 | Threat landscape | http://127.0.0.1:8000/landscape |
 | System health (checks, model changes, problem reports) | http://127.0.0.1:8000/health |
+| Brief review (judge each machine-written brief) | http://127.0.0.1:8000/review |
 | Ask EdgeWatch (chat) | http://127.0.0.1:8000/ask |
 | API reference (interactive) | http://127.0.0.1:8000/docs |
 
@@ -312,6 +313,7 @@ edgewatch fairness                    # recall at 10% by vendor size, KEV histor
 edgewatch chat-eval run --split redteam   # prompt injection, attack requests, leading KEV questions, out of scope
 edgewatch feedback                    # open problem reports (from "Report a problem" on CVE and Ask pages)
 edgewatch feedback --resolve 3 --note "brief re-written with prompt v4"
+edgewatch review                      # human review of briefs so far (filled on the Review page, /review)
 ```
 
 On the dashboard:
@@ -381,6 +383,7 @@ edgewatch/
   modeling/           dataset, models, evaluation, selection, freeze, briefs, fairness
   production.py       live scoring, Today's brief, live scorecard
   health.py, monitoring.py, changelog.py, feedback.py   System health and accountability
+  review.py           human review of briefs (the Review page fills the spot-check sheet)
   chat/               Ask EdgeWatch (tools, retrieval, grounding, agent, eval, red team)
   web/app.py          FastAPI: /api/* JSON + pages
   web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)

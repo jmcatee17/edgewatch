@@ -1,4 +1,5 @@
-"""Responsible AI commands: fairness (subgroup recall and calibration) and problem reports."""
+"""Responsible AI commands: fairness (subgroup recall and calibration), problem reports and the
+human review of briefs."""
 from __future__ import annotations
 
 from .common import pct
@@ -70,4 +71,29 @@ def feedback(args) -> None:
     print(f"report #{args.resolve} resolved" if ok else f"no open report #{args.resolve}")
 
 
-COMMANDS = {"fairness": fairness, "feedback": feedback}
+def _accuracy(t: dict) -> str:
+    if not t["reviewed"]:
+        return "none judged yet"
+    rng = f", 90% range {pct(t['range'][0]).strip()}-{pct(t['range'][1]).strip()}" if t["range"] else ""
+    return f"{t['accurate']}/{t['reviewed']} accurate ({pct(t['accuracy']).strip()}{rng})"
+
+
+def _tally_line(name: str, t: dict) -> str:
+    use = f"mean usefulness {t['useful_mean']}/5 over {t['useful_n']}" if t["useful_mean"] is not None else "no usefulness scores"
+    return f"  {name:<10} {t['reviewed']:>3}/{t['briefs']:<3} reviewed   {_accuracy(t)}   {use}"
+
+
+def review(args) -> None:
+    from pathlib import Path
+    from .. import review as rv
+    from ..config import settings
+    path = Path(args.sheet) if args.sheet else settings.review_sheet
+    if not path.exists():
+        raise SystemExit(f"no review sheet at {path}: write one with edgewatch explain --review {path}")
+    s = rv.summary(rv.load(path)[1])
+    print(f"BRIEF REVIEW  {path}  (fill it on the Review page, /review)")
+    for name, t in (("all", s), ("flagged", s["flagged"]), ("unflagged", s["unflagged"])):
+        print(_tally_line(name, t))
+
+
+COMMANDS = {"fairness": fairness, "feedback": feedback, "review": review}

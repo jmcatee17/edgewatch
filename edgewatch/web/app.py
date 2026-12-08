@@ -1,7 +1,7 @@
 """FastAPI app: JSON API under /api, server-rendered pages at /.
 
-The web app only reads, except for problem reports (POST /api/feedback) and Ask EdgeWatch's
-chat log. The pipeline writes; SQLite WAL lets both run at once.
+The web app only reads, except for problem reports (POST /api/feedback), brief reviews
+(PUT /api/review/{cve_id}, written to the review CSV) and Ask EdgeWatch's chat log. The pipeline writes; SQLite WAL lets both run at once.
 """
 from __future__ import annotations
 
@@ -259,6 +259,33 @@ def api_feedback(report: Report):
         return {"id": feedback.add(conn, report.kind, report.note, report.cve_id)}
 
 
+class Verdict(BaseModel):
+    accurate: Literal["y", "n", ""]
+    useful: int | None = Field(None, ge=1, le=5)
+    notes: str = Field("", max_length=2000)
+
+
+@app.get("/api/review", tags=["system"])
+def api_review():
+    """The brief spot-check sheet: each brief with its day-one facts, hindsight kept apart,
+    the review so far, and a summary (accuracy with a 90% range, usefulness)."""
+    from .. import review
+    return review.sheet(settings.review_sheet)
+
+
+@app.put("/api/review/{cve_id}", tags=["system"])
+def api_review_save(cve_id: str, verdict: Verdict):
+    """Record one human verdict in the sheet's REVIEW_ columns; returns the new summary."""
+    from .. import review
+    if not settings.review_sheet.exists():
+        raise HTTPException(404, "no review sheet: run edgewatch explain --review first")
+    try:
+        review.record(settings.review_sheet, cve_id, verdict.accurate, verdict.useful, verdict.notes)
+    except KeyError:
+        raise HTTPException(404, f"{cve_id} is not in the review sheet")
+    return review.summary(review.load(settings.review_sheet)[1])
+
+
 # ------------------------------------------------------------ pages
 
 NAV = [
@@ -266,6 +293,7 @@ NAV = [
     ("performance", "Model performance", None),
     ("landscape", "Threat landscape", None),
     ("health", "System health", None),
+    ("review", "Brief review", None),
     ("ask", "Ask EdgeWatch", None),
 ]
 
@@ -307,6 +335,15 @@ def health_page(request: Request, conn=Depends(db)):
     lu = queries.last_updated(conn)
     return templates.TemplateResponse(request, "health.html", {
         "nav": NAV, "active": "health",
+        "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
+    })
+
+
+@app.get("/review", response_class=HTMLResponse, include_in_schema=False)
+def review_page(request: Request, conn=Depends(db)):
+    lu = queries.last_updated(conn)
+    return templates.TemplateResponse(request, "review.html", {
+        "nav": NAV, "active": "review", "sheet": settings.review_sheet.name,
         "updated": lu["jobs"].get("kev"), "catalog": lu["kev_catalog_version"],
     })
 

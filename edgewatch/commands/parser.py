@@ -110,6 +110,8 @@ def _responsible(sub) -> None:
     fb = sub.add_parser("feedback", help="list open problem reports (wrong brief, answer or score), or resolve one")
     fb.add_argument("--resolve", type=int, metavar="ID", help="mark this report resolved")
     fb.add_argument("--note", help="what was done (needed with --resolve)")
+    rv = sub.add_parser("review", help="summarise the human review of briefs (filled on the Review page)")
+    rv.add_argument("--sheet", metavar="CSV", help="review sheet (default EDGEWATCH_REVIEW_SHEET)")
 
 
 def _assistant(sub) -> None:

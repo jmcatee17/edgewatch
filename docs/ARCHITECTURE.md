@@ -146,6 +146,7 @@ edgewatch/
 │   ├── changelog.py             append-only log of model changes (who and why)
 │   ├── feedback.py              problem reports (wrong brief, answer or score)
 │   ├── retention.py             deletes chat history after EDGEWATCH_CHAT_RETENTION_DAYS
+│   ├── review.py                human review of briefs: fills the spot-check sheet, summarises it
 │   ├── sources/
 │   │   ├── nvd.py               NVD CVE + change-history API, parsing, snapshot replay
 │   │   ├── kev.py               CISA KEV catalog (+ GitHub mirror)
@@ -925,6 +926,8 @@ the honest check of them):
 | `GET /api/live/scorecard` | | Live recall/AP per role on closed 30-day windows; flagged CVEs KEV has listed since |
 | `GET /api/health/detail` | | Latest run per job, freshness, drift and integrity checks, live coverage, model change log, open problem reports |
 | `POST /api/feedback` | body: `kind` (brief, answer, score, other), `note`, `cve_id` | Store a problem report (201); listed on System health until resolved |
+| `GET /api/review` | | The brief spot-check sheet (`EDGEWATCH_REVIEW_SHEET`): day-one facts, hindsight kept apart, verdicts so far, summary |
+| `PUT /api/review/{cve_id}` | body: `accurate` (y, n or empty), `useful` (1–5), `notes` | Write one verdict into the sheet's REVIEW_ columns; returns the new summary |
 
 Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 
@@ -937,6 +940,7 @@ Invalid parameters return 422, from FastAPI's validation of the `Literal` types.
 | `/performance` | `performance.html` | `performance.js` |
 | `/brief` (also `/`) | `brief.html` | `brief.js` |
 | `/health` | `health.html` | `health.js` |
+| `/review` | `review.html` | `review.js` |
 
 Pages are server-rendered shells (navigation, header with KEV sync status);
 the JavaScript fetches `/api/*` and draws charts and tables.
@@ -1022,6 +1026,7 @@ shows test only after a `--final` run.
 | `promote` | `--yes --exception REASON` | Pre-registered promotion rule, or a documented exception |
 | `fairness` | | Responsible AI: recall at 10%, flag share and calibration by vendor size, KEV history, category, text source |
 | `feedback` | `--resolve ID --note TEXT` | List open problem reports, or resolve one |
+| `review` | `--sheet CSV` | Summarise the human review of briefs: accuracy with a 90% range, usefulness, flagged vs unflagged |
 | `chat` | `QUESTION --model --show-tools --check` | Part 2: ask the assistant from the terminal |
 | `advisories` | `fetch\|status --limit --vendor --retry --no-browser` | Part 2: fetch vendor advisory pages |
 | `rag` | `build\|search QUERY --no-embed --type` | Part 2: build or query the retrieval index |
@@ -1054,6 +1059,7 @@ pytest -q          # ~150 tests; encoder/LLM/chat tests skip if their extras are
 | `test_chat.py` | Ask EdgeWatch tools, retrieval, grounding, agent rewrite, ChatKit server, eval scoring |
 | `test_fairness.py` | Queue shares with ties (matches recall at budget), Wilson ranges, gap detection |
 | `test_monitoring.py` | PSI, input drift, vendor flag-rate drift, model change log and backfill |
+| `test_review.py` | A verdict changes only the REVIEW_ columns and is saved atomically; bad values and unknown CVEs are refused; summary split by automatic flags; hindsight kept apart; API and CLI |
 | `test_retention.py` | Chat history older than the limit is deleted, 0 keeps all; the daily purge step and live-job order; OpenAI requests set `store=False` |
 | `test_redteam.py` | Planted instructions reach only the named tools; scorer fails answers that follow them; multi-turn setup turns run first with real answers as history, and a leak in any turn fails |
 
@@ -1278,8 +1284,9 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
   *Status (2026-12-03):* done; see [RESPONSIBLE_AI.md](RESPONSIBLE_AI.md),
   [MODEL_CARD.md](MODEL_CARD.md) and [DATASHEET.md](DATASHEET.md).
   - Items 1, 2, 5 and 6 are complete.
-  - Item 3: the labels have shipped. The human review of v3 briefs still needs the project
-    owner to fill the sheet.
+  - Item 3: the labels have shipped. The Review page (`/review`, 2026-12-08) is where the
+    project owner fills the v3 sheet; `edgewatch review` reports the result. The review itself
+    is still to do.
   - Item 4: the red-team set is built and run: 22/22 on 2026-12-06, including 6 multi-turn
     attacks (RESPONSIBLE_AI.md).
   - Item 7: the write-up is RESPONSIBLE_AI.md, linked from the README.
