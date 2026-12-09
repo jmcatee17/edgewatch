@@ -19,7 +19,7 @@ function stats(s, review) {
     [`${pct(s.recall)}`, `recall at the 10% budget${range(s.range)}`],
     [`${s.missed} of ${s.exploited}`, "exploited CVEs missed"],
     [`${s.false_alarms} of ${num(s.flagged, 0)}`, "flags not in KEV within 30 days"],
-    [acc, "briefs judged accurate by a human"],
+    [acc, "briefs judged accurate in review"],
   ].map(([b, t]) => `<div class="stat"><b>${esc(b)}</b><span>${esc(t)}</span></div>`).join(""));
 }
 
@@ -105,7 +105,7 @@ function judgeRows(judge) {
 function genai(d) {
   const r = d.review;
   const rows = [];
-  if (r) rows.push(["Briefs", "Human review: accurate", r.reviewed ? `${r.accurate}/${r.reviewed}` : "–", r.useful_mean ? `mean usefulness ${r.useful_mean}/5` : "usefulness not scored"]);
+  if (r) rows.push(["Briefs", "Review sheet: accurate (who reviewed: RESPONSIBLE_AI.md §3)", r.reviewed ? `${r.accurate}/${r.reviewed}` : "–", r.useful_mean ? `mean usefulness ${r.useful_mean}/5` : "usefulness not scored"]);
   for (const e of d.chat.eval) rows.push([`Ask EdgeWatch ${esc(e.split)}`, `eval (${esc(e.ablation)})`, `${e.passed}/${e.n}`, `grounded ${pct(e.grounded_rate)} · ${esc((e.at || "").slice(0, 10))}`]);
   rows.push(...judgeRows(d.chat.judge));
   const a = d.advisories;

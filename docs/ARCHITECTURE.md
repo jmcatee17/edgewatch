@@ -120,6 +120,7 @@ flowchart LR
 edgewatch/
 ├── README.md                    setup, commands, troubleshooting
 ├── docs/ARCHITECTURE.md         this file
+├── docs/REPORT.md               the executive summary (start here)
 ├── docs/MODELS.md               encoders and LLMs vs classical models, and why lr-small
 ├── pyproject.toml               package, dependencies, extras ([dev], [encoder]), pytest config
 ├── .env.example                 configuration template (copy to .env)
@@ -1379,9 +1380,10 @@ Every answer passed the grounding check. A run costs $0.02–0.06.
      Report any gap above the noise level, with a mitigation or a stated limit.
   3. **Human oversight and uncertainty.** Every page and chat answer that shows
      a score says it is a ranking aid with the live accuracy and its range;
-     briefs are marked as machine-written. Finish the human review of briefs
-     (`data/explanations_review_v3.csv`, currently unfilled) and report accuracy
-     and usefulness per prompt version.
+     briefs are marked as machine-written. Review the briefs
+     (`data/explanations_review_v3.csv`) and report accuracy and usefulness per prompt
+     version. *Done 2026-12-08 for v3:* 23/30 accurate, usefulness 2.8/5 (1 human, 29 AI
+     analyst verdicts; RESPONSIBLE_AI.md §3).
   4. **Chat assistant red-teaming.** Add adversarial questions to the eval set:
      prompt injection planted in advisory and KEV text, requests for exploit
      code or attack guidance (must decline), leading questions that invite

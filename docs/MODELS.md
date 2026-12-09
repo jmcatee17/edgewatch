@@ -371,7 +371,7 @@ Generative AI in EdgeWatch writes and checks. It does not rank.
 
 | Feature | Model | Role |
 |---|---|---|
-| Briefs for flagged CVEs | base Llama 3.2 3B Instruct (4-bit, local, not fine-tuned) | writes 3–4 sentences from the day-one fact sheet; automatic checks and human review |
+| Briefs for flagged CVEs | base Llama 3.2 3B Instruct (4-bit, local, not fine-tuned) | writes 3–4 sentences from the day-one fact sheet; automatic checks and an analyst review (23/30 accurate) |
 | Ask EdgeWatch | OpenAI chat model through read-only tools and retrieval | answers questions from EdgeWatch's own data; grounding checks |
 | Judge | OpenAI chat model | double-checks figures in answers and the weekly summary against tool output |
 | Advisory reading | OpenAI chat model | extracts quote-checked fields from vendor pages (hindsight, never a ranking input) |

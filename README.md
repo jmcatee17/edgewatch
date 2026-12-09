@@ -4,6 +4,9 @@ Early warning for exploitation of edge devices (firewalls, VPNs, routers, gatewa
 A daily pipeline collects CVEs, CISA KEV, and EPSS; a FastAPI dashboard shows the
 data, and from Week 2 on, the model's predictions and accuracy.
 
+**Start here: [docs/REPORT.md](docs/REPORT.md)**, a 3-page summary of the problem, data, method,
+results, model choice, Responsible AI and limitations.
+
 For how everything fits together (data flow, schema, leakage controls, training,
 backend and frontend), see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
@@ -411,7 +414,7 @@ edgewatch/
   web/templates, web/static   Jinja2 pages, CSS, ES-module page scripts (Chart.js vendored, works offline)
 tests/                pytest (helpers.py: shared fixtures)
 deploy/               launchd job
-docs/                 ARCHITECTURE.md, MODELS.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_AI.md
+docs/                 REPORT.md, ARCHITECTURE.md, MODELS.md, MODEL_CARD.md, DATASHEET.md, RESPONSIBLE_AI.md
 ```
 
 Code quality: every file must pass the [Topos](https://github.com/Krv-Labs/topos) gates

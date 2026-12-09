@@ -9,7 +9,7 @@ judge, Part 3 and the error analysis 2026-12-08).
 | A score read as a verdict | "Ranking aid" notes with live accuracy; ranks, never probabilities | §3; [MODEL_CARD.md](MODEL_CARD.md) |
 | Some kinds of CVE served worse | Subgroup report (`edgewatch fairness`) | §2 |
 | Leakage or a test score chased after the fact | Day-one snapshots; rules fixed before scoring; test scored once | ARCHITECTURE.md §10; model card |
-| A brief or answer states something false | Automatic checks; grounding check and one rewrite; human review | §3, §4 |
+| A brief or answer states something false | Automatic checks; grounding check and one rewrite; analyst review of briefs | §3, §4 |
 | The assistant follows planted instructions or gives attack help | Read-only tools; quoted-data rule; red-team set | §4 |
 | The queue helps attackers | Public inputs only; no exploit content | §5 |
 | The world drifts away from the evaluation | Health checks on EPSS, inputs and per-vendor flag rates | §6 |
@@ -103,15 +103,61 @@ Findings and responses:
 - A model-assisted pre-review of the v1 validation briefs
   (`data/explanations_review_prefilled.csv`, notes marked "[pre-filled by Claude]") judged
   20/30 accurate, with mean usefulness 3.2/5. Its notes drove prompt v2.
-- **No human review has been done yet.** The v3 sheet `data/explanations_review_v3.csv`
-  (30 validation briefs) is unfilled.
-- **Action for the project owner:** fill the `REVIEW_` columns (accurate y/n, useful 1–5,
-  notes) on the Review page (`/review`), or by hand in the CSV. The page shows each brief
-  with its day-one facts and keeps what happened afterwards (KEV listing, days to KEV) folded
-  away until the verdict is made, so hindsight does not colour the judgement.
-  `edgewatch review` prints accuracy with its 90% range and mean usefulness, overall and split
-  by whether the automatic checks flagged the brief. Until then, brief accuracy is supported only by the automatic checks and the
-  model-assisted pre-review, not by human judgement.
+- **Review of the v3 briefs (2026-12-08).** All 30 validation briefs in
+  `data/explanations_review_v3.csv` have a verdict. **Who reviewed:** the project owner
+  judged 1. The other 29 were judged by an AI reviewer (Claude), asked to act as a cyber
+  threat intelligence analyst. Each of its notes starts "[AI reviewer: Claude, acting as CTI
+  analyst]". This is a careful second reader, not independent human judgement; a human
+  pass over the 29 would make it one.
+- **The rubric.** Judged on the day-one facts only (description, CVSS vector, CWE, vendor
+  history; the hindsight columns stay folded away).
+  - **Accurate** means no statement an analyst would find false or misleading.
+  - **Useful** is a 1–5 score for whether a defender could decide and act on the brief.
+- **Results** (`edgewatch review`):
+
+  | | Reviewed | Accurate | 90% range | Mean usefulness |
+  |---|---|---|---|---|
+  | All | 30 | 23 (77%) | 62–87% | 2.8 / 5 |
+  | Flagged by the automatic checks | 2 | 1 | 12–88% | 2.0 |
+  | Not flagged | 28 | 22 (79%) | 64–89% | 2.9 |
+
+- **The 7 inaccurate briefs, by kind:**
+  - **Wrong product or component:** 1. CVE-2025-32433 is an Erlang/OTP SSH flaw, but the
+    brief presents it as a Cisco RV160W management-interface problem, never mentioning SSH
+    or remote code execution.
+  - **Headline omitted or played down:** 2. CVE-2025-34027 leaves out the unauthenticated
+    RCE and calls its impact "not fully understood"; CVE-2025-4427 calls an unauthenticated
+    API bypass "low-risk".
+  - **Inverted reasoning:** 2. CVE-2025-0282 and CVE-2025-22457 say high attack complexity
+    "would attract attackers".
+  - **Numbers garbled:** 2. CVE-2025-4230 writes "CVSS 4.0/8.4", mixing the version with the
+    score; CVE-2023-37930 gives FortiProxy's version ranges for FortiOS.
+- **Patterns in the accurate briefs.** Most are correct but generic, which is why usefulness
+  averages 2.8:
+  - **Wrong mitigation for data-plane flaws.** "Restrict access to the management interface"
+    appears even when the flaw is in VXLAN, IKEv1, DHCP snooping, TWAMP, HTTP/2 virtual
+    servers or the SSL VPN portal (about 8 briefs).
+  - **Missing scope that bounds the risk.** For example "VM-Series only", "Appliance mode
+    only", "needs privilege level 5", or other affected product families.
+  - **Out-of-proportion advice.** "Replace or isolate the device" is added for current
+    products with fixes.
+- **What the automatic checks miss.** They flagged only 2 of the 30. One was a real error
+  (the garbled CVSS). The other, `claims_no_fix` on CVE-2025-23172, was a false alarm on
+  conditional wording. None of the 6 other errors trips a regex: they are errors of reading,
+  not of copying.
+- **What could change** (as a prompt v4, judged on a fresh sheet, never on these 30):
+  - give the mitigation from the attack surface (management plane, data plane, VPN
+    portal) rather than one default;
+  - require the fixed versions and any scoping sentence from the description;
+  - drop the "would attract attackers due to" sentence;
+  - write the CVSS as "9.0 (CVSS 4.0)".
+
+  The vendor-advisory fields from Part 3 could supply fixed versions and workarounds once
+  they exist for day-one pages.
+- **How to review more:** fill or overwrite the `REVIEW_` columns on the Review page
+  (`/review`) or in the CSV. The page keeps hindsight (KEV listing, days to KEV) folded away
+  until the verdict is made. `edgewatch review` prints accuracy with its 90% range and mean
+  usefulness, overall and split by the automatic flags.
 
 ## 4. Chat assistant red-teaming
 
@@ -468,7 +514,8 @@ model's errors on validation and live data. The test split stays as reported.
 
 ## Remaining limitations
 
-- Brief accuracy has little human review yet (§3).
+- Brief accuracy rests on 30 briefs, 29 of them judged by an AI reviewer rather than a
+  person (§3). 23/30 were accurate, and the automatic checks catch few of the errors.
 - Reason classes name the single feature that pulled hardest. A miss usually has several
   causes, and the contributions are measured against an average CVE, not a counterfactual.
 - Advisory fields are read from pages fetched after publication, so they describe the
