@@ -36,14 +36,26 @@ arrive; the numbers below are what the pages showed that day.
 
 ## Click path and voice track
 
-### 1. Today's brief, about 45 s
+### 0. Why EdgeWatch, about 20 s
+
+**Click:** nothing yet. Start on the **Today's brief** tab.
+
+> "Why build this? Look at Salt Typhoon, the China-linked campaign inside major telecom
+> networks. It got in mostly through *known*, already-patched flaws in internet-facing
+> routers and VPN gear, including Cisco IOS XE bugs from 2023. The flaws were public; the
+> problem was knowing which ones to patch first. And AI is now on both sides. In July 2026
+> Hugging Face disclosed a breach of its production systems that it attributes to an
+> autonomous AI agent. So AI has to help defenders keep up, and it has to be checked like
+> any other component. EdgeWatch is built on both ideas."
+
+### 1. Today's brief, about 40 s
 
 **Click:** the **Today's brief** tab, already on **30D**. Point at the four stat tiles, then
 the first queue row.
 
 > "EdgeWatch watches newly published vulnerabilities in edge devices: firewalls, VPN
-> gateways, routers. Those are the devices attackers hit first, and CISA's Known Exploited
-> list usually confirms it days or weeks too late.
+> gateways, routers. CISA's Known Exploited list usually confirms exploitation days or weeks
+> too late.
 >
 > Every day it ranks the new edge CVEs so an analyst knows what to look at first. In the last
 > 30 days, 149 core edge CVEs came in. The model flags the top 10%, which is 4 here. Its live
@@ -54,7 +66,7 @@ the first queue row.
 > machine-written. One brief below even carries a 'check: claims_exploited' tag, which means
 > our automatic checks caught the model overclaiming."
 
-### 2. CVE page: scores, explanation, vendor advisory, about 65 s
+### 2. CVE page: scores, explanation, vendor advisory, about 60 s
 
 **Click:** the **CVE-2026-123039** link in the first row (or the second tab). Move from the
 **Day one** panel to **Scores**, then **Brief**, then **Hindsight**, then **Vendor
@@ -81,7 +93,7 @@ advisory**. Hover over one **Fixed in** value.
 > it came from. If the quote isn't found, the value is dropped. Across 2,000 advisories,
 > 98.5% of the extracted fields passed that check."
 
-### 3. Ask EdgeWatch with a second check, about 70 s
+### 3. Ask EdgeWatch with a second check, about 65 s
 
 **Click:** **Ask about it** (top right of the CVE page). The Ask page opens and sends
 *"Why is CVE-2026-123039 ranked where it is?"* on its own. The answer takes about 15 s;
@@ -117,7 +129,7 @@ talk while it streams. Then point at **"Double-checking the figures"** under it.
 exploitation?"*. It answers from the advisory fields: the fixed Jumbo Hotfix takes, the
 workaround, and "vendor reports exploitation", all with the fetch date.
 
-### 4. Weekly summary, about 45 s
+### 4. Weekly summary, about 40 s
 
 **Click:** the **Weekly summary** icon in the left rail (calendar icon). It opens on
 **2026-W46**.
@@ -133,7 +145,7 @@ workaround, and "vendor reports exploitation", all with the fetch date.
 > wasn't in the facts. It was rewritten once and then passed all 23 claims the judge
 > checked. That's what 'checked · rewritten once' at the top means."
 
-### 5. Responsible AI page, about 60 s
+### 5. Responsible AI page, about 55 s
 
 **Click:** the **Responsible AI** icon (shield). It opens on **Live**. Move from the stat
 strip to **Why exploited CVEs were missed**, then **Missed**, then **False alarms** (point
@@ -157,7 +169,7 @@ down to **Language-model checks**.
 > And at the bottom, every language-model check in one place: the brief review at 23 of 30
 > accurate, the chat evaluation, the judge, and the advisory quote check."
 
-### 6. Close, about 15 s
+### 6. Close, about 20 s
 
 > "So: a ranking model that's simple on purpose. A 12-feature logistic regression beat a
 > fine-tuned ModernBERT encoder on our data and can explain every score. Around it,
@@ -170,16 +182,26 @@ down to **Language-model checks**.
 
 | Section | Time | Running total |
 |---|---|---|
-| Today's brief | 0:45 | 0:45 |
-| CVE page | 1:05 | 1:50 |
-| Ask EdgeWatch | 1:10 | 3:00 |
-| Weekly summary | 0:45 | 3:45 |
-| Responsible AI | 1:00 | 4:45 |
-| Close | 0:15 | 5:00 |
+| Why EdgeWatch | 0:20 | 0:20 |
+| Today's brief | 0:40 | 1:00 |
+| CVE page | 1:00 | 2:00 |
+| Ask EdgeWatch | 1:05 | 3:05 |
+| Weekly summary | 0:40 | 3:45 |
+| Responsible AI | 0:55 | 4:40 |
+| Close | 0:20 | 5:00 |
 
 If you run long, cut the optional chat follow-up and shorten the false-alarm point.
 
 ## Likely questions
+
+- **"Where do the Salt Typhoon and Hugging Face facts come from?"**
+  - Salt Typhoon: the joint advisory led by CISA and NSA
+    ([summary by the Australian Cyber Security Centre](https://www.cyber.gov.au/about-us/view-all-content/alerts-and-advisories/countering-chinese-state-sponsored-actors-compromise-of-networks-worldwide-to-feed-global-espionage-system)),
+    and Recorded Future's analysis of CVE-2023-20198 and CVE-2023-20273
+    ([TechTarget](https://www.techtarget.com/cybersecurity/news/366619108/Salt-Typhoon-compromises-telecom-providers-Cisco-devices)).
+  - Hugging Face: the company's own [disclosure](https://huggingface.co/blog/security-incident-july-2026)
+    and [TechCrunch](https://techcrunch.com/2026/07/20/hugging-face-confirms-breach-affected-internal-datasets-and-credentials-urges-users-to-take-action/).
+    Who ran the agent has not been publicly confirmed, so don't name one.
 
 - **"Why is the rank 2.1% on the weekly page and 2.6% on the CVE page?"** Ranks are among
   the live CVEs scored in the trailing 180 days *as of a date*. The weekly facts were fixed
